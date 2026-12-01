@@ -11,6 +11,22 @@ struct PhotoFilenameRecoveryCandidate: Sendable {
 }
 
 enum PhotoFilenameRecoveryPolicy {
+    /// Identical bytes may belong to different Photos assets with
+    /// different original names. Never assign one guessed name to
+    /// multiple distinct staged queue entries.
+    static func uniquePendingMatches(
+        _ candidates: [(taskID: UUID, name: String, sha256: Data)]
+    ) -> [(UUID, String)] {
+        var counts: [Data: Int] = [:]
+        for candidate in candidates {
+            counts[candidate.sha256, default: 0] += 1
+        }
+        return candidates.compactMap { item in
+            counts[item.sha256] == 1
+                ? (item.taskID, item.name) : nil
+        }
+    }
+
     static func uniquelyMatchingName(
         byteCount: Int64,
         sha256: Data,
