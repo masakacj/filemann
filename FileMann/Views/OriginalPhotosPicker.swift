@@ -60,34 +60,10 @@ struct OriginalPhotosPicker: UIViewControllerRepresentable {
         private func originalFilenameIfAccessible(
             for result: PHPickerResult
         ) -> String? {
-            let authorization = PHPhotoLibrary.authorizationStatus(
-                for: .readWrite
+            PhotoAssetFilenameResolver.originalFilename(
+                assetIdentifier: result.assetIdentifier,
+                provider: result.itemProvider
             )
-            guard authorization == .authorized ||
-                    authorization == .limited,
-                  let identifier = result.assetIdentifier,
-                  let asset = PHAsset.fetchAssets(
-                    withLocalIdentifiers: [identifier],
-                    options: nil
-                  ).firstObject else {
-                return nil
-            }
-            let resources = PHAssetResource.assetResources(for: asset)
-            let selectedType = FileMannMediaRepresentation
-                .preferredTypeIdentifier(
-                    from: result.itemProvider.registeredTypeIdentifiers
-                )
-            let isVideo = selectedType.flatMap(UTType.init)
-                .map { $0.conforms(to: .movie) || $0.conforms(to: .video) }
-                ?? asset.mediaType == .video
-            let matching: Set<PHAssetResourceType> = isVideo
-                ? [.video, .pairedVideo, .fullSizeVideo]
-                : [.photo, .fullSizePhoto, .alternatePhoto]
-            // A Live Photo has separate HEIC and MOV resources. Select the
-            // filename for the representation actually requested, not
-            // simply the first resource returned by Photos.
-            let chosen = resources.first { matching.contains($0.type) }
-            return chosen?.originalFilename
         }
 
         func picker(
