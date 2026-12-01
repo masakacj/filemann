@@ -725,7 +725,7 @@ final class ArchiveViewModel: ObservableObject {
             let identified: [(UUID, String)] = await Task.detached(
                 priority: .userInitiated
             ) {
-                var result: [(UUID, String)] = []
+                var result: [(taskID: UUID, name: String, sha256: Data)] = []
                 for snapshot in snapshots {
                     guard selected.contains(where: {
                         $0.byteCount == snapshot.fileSize
@@ -744,10 +744,15 @@ final class ArchiveViewModel: ObservableObject {
                         sha256: digest,
                         candidates: selected
                     ) {
-                        result.append((snapshot.id, name))
+                        result.append((
+                            taskID: snapshot.id, name: name,
+                            sha256: digest
+                        ))
                     }
                 }
-                return result
+                return PhotoFilenameRecoveryPolicy.uniquePendingMatches(
+                    result
+                )
             }.value
 
             guard let self else { return }
