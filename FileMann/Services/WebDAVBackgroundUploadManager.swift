@@ -14,6 +14,8 @@ private struct BackgroundUploadDescriptor: Codable {
     let baseURLString: String
     // Optional for decoding tasks scheduled by previous releases.
     let uploadMode: WebDAVUploadMode?
+    var attemptID: UUID? = nil
+    var lane: TransferUploadLane? = nil
 }
 
 final class WebDAVBackgroundUploadManager: NSObject {
@@ -35,6 +37,12 @@ final class WebDAVBackgroundUploadManager: NSObject {
     private let pendingFinalizations = DispatchGroup()
     private let finalizingLock = NSLock()
     private var finalizingTaskIDs = Set<UUID>()
+    // Register before resume(), and retain through receipt persistence.
+    // Prevents a short getAllTasks/delegate race from re-submitting a PUT.
+    private var submittedAttempts: [UUID: UUID] = [:]
+    private var foregroundScopes: [UUID: URL] = [:]
+    private var foregroundAttempts = Set<UUID>()
+    private var handoffAttempts = Set<UUID>()
 
     private lazy var legacySession: URLSession = makeSession(
         identifier: Self.sessionIdentifier,
@@ -48,12 +56,16 @@ final class WebDAVBackgroundUploadManager: NSObject {
         identifier: Self.remoteSessionIdentifier,
         maximumConnections: WebDAVUploadSchedulingPolicy.maximumWANHTTPConnections
     )
+    private lazy var foregroundSession = makeForegroundSession()
     private var allSessions: [URLSession] {
-        [legacySession, localSession, remoteSession]
+        [legacySession, localSession, remoteSession, foregroundSession]
     }
 
     private override init() {
         super.init()
+        // Instantiate once before publication of the singleton. Session
+        // lookup is subsequently read-only across UI/cleanup actors.
+        _ = allSessions
     }
 
     func schedule(
@@ -65,7 +77,9 @@ final class WebDAVBackgroundUploadManager: NSObject {
         expectedBytes: Int64,
         baseURLString: String,
         uploadMode: WebDAVUploadMode,
-        usesLocalLAN: Bool
+        usesLocalLAN: Bool,
+        attemptID: UUID,
+        lane: TransferUploadLane
     ) throws {
         let descriptor = BackgroundUploadDescriptor(
             taskID: taskID,
@@ -73,7 +87,9 @@ final class WebDAVBackgroundUploadManager: NSObject {
             finalPath: finalPath,
             expectedBytes: expectedBytes,
             baseURLString: baseURLString,
-            uploadMode: uploadMode
+            uploadMode: uploadMode,
+            attemptID: attemptID,
+            lane: lane
         )
         let data = try JSONEncoder().encode(descriptor)
 
@@ -82,8 +98,9 @@ final class WebDAVBackgroundUploadManager: NSObject {
         }
 
         let didStart = sourceURL.startAccessingSecurityScopedResource()
+        var retainedScope = false
         defer {
-            if didStart {
+            if didStart && !retainedScope {
                 sourceURL.stopAccessingSecurityScopedResource()
             }
         }
@@ -92,7 +109,26 @@ final class WebDAVBackgroundUploadManager: NSObject {
             throw WebDAVArchiveError.sourceUnavailable
         }
 
-        let uploadSession = usesLocalLAN ? localSession : remoteSession
+        finalizingLock.lock()
+        guard submittedAttempts[taskID] == nil,
+              !finalizingTaskIDs.contains(taskID) else {
+            finalizingLock.unlock()
+            throw WebDAVArchiveError.invalidResponse
+        }
+        submittedAttempts[taskID] = attemptID
+        // A foreground upload can continue reading the security-scoped
+        // source, without a permanent duplicate in the app's tmp.
+        if lane == .foreground {
+            foregroundAttempts.insert(attemptID)
+            if didStart {
+                foregroundScopes[attemptID] = sourceURL
+                retainedScope = true
+            }
+        }
+        finalizingLock.unlock()
+
+        let uploadSession = lane == .foreground
+            ? foregroundSession : (usesLocalLAN ? localSession : remoteSession)
         let upload = uploadSession.uploadTask(with: request, fromFile: sourceURL)
         upload.taskDescription = description
         upload.resume()
@@ -109,11 +145,51 @@ final class WebDAVBackgroundUploadManager: NSObject {
     }
 
     func suspendAll() {
-        forEachSubmittedTask { $0.suspend() }
+        forEachSubmittedTask {
+            if !TaskStore.shouldResumeArchive() && $0.state == .running {
+                $0.suspend()
+            }
+        }
     }
 
     func resumeAll() {
-        forEachSubmittedTask { $0.resume() }
+        forEachSubmittedTask {
+            if TaskStore.shouldResumeArchive() && $0.state == .suspended {
+                $0.resume()
+            }
+        }
+    }
+
+    /// A normal foreground URLSession cannot be converted in-place to a
+    /// background task. Cancel only those foreground PUTs and retry them
+    /// under a new durable attempt after their callbacks have settled.
+    /// Large videos already use the system session and are not cancelled.
+    func handoffForegroundTransfers() async {
+        let _: Void = await withCheckedContinuation { continuation in
+            foregroundSession.getAllTasks { tasks in
+                defer { continuation.resume() }
+                guard TaskStore.shouldResumeArchive() else { return }
+                for task in tasks {
+                    guard let descriptor = self.descriptor(for: task),
+                          let attempt = descriptor.attemptID,
+                          task.state == .running || task.state == .suspended else { continue }
+                    self.finalizingLock.lock()
+                    self.handoffAttempts.insert(attempt)
+                    self.finalizingLock.unlock()
+                    task.cancel()
+                }
+            }
+        }
+        for _ in 0..<20 {
+            if !hasForegroundAttempts() || !TaskStore.shouldResumeArchive() || Task.isCancelled { return }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
+    }
+
+    private func hasForegroundAttempts() -> Bool {
+        finalizingLock.lock()
+        defer { finalizingLock.unlock() }
+        return !foregroundAttempts.isEmpty
     }
 
     /// Cancels all current and legacy FileMann URLSession uploads only.
@@ -170,7 +246,30 @@ final class WebDAVBackgroundUploadManager: NSObject {
     private func pendingFinalizingIDs() -> Set<UUID> {
         finalizingLock.lock()
         defer { finalizingLock.unlock() }
-        return finalizingTaskIDs
+        return finalizingTaskIDs.union(submittedAttempts.keys)
+    }
+
+    private func finishSubmission(_ descriptor: BackgroundUploadDescriptor) {
+        finalizingLock.lock()
+        var source: URL?
+        if let attempt = descriptor.attemptID {
+            if submittedAttempts[descriptor.taskID] == attempt {
+                submittedAttempts.removeValue(forKey: descriptor.taskID)
+            }
+            source = foregroundScopes.removeValue(forKey: attempt)
+            handoffAttempts.remove(attempt)
+            foregroundAttempts.remove(attempt)
+        }
+        finalizingTaskIDs.remove(descriptor.taskID)
+        finalizingLock.unlock()
+        source?.stopAccessingSecurityScopedResource()
+        pendingFinalizations.leave()
+    }
+
+    private func wasHandoff(_ descriptor: BackgroundUploadDescriptor) -> Bool {
+        finalizingLock.lock()
+        defer { finalizingLock.unlock() }
+        return descriptor.attemptID.map { handoffAttempts.contains($0) } ?? false
     }
 
     private func markFinalizing(_ id: UUID, active: Bool) {
@@ -230,28 +329,27 @@ final class WebDAVBackgroundUploadManager: NSObject {
         )
     }
 
+    private func makeForegroundSession() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.waitsForConnectivity = false
+        configuration.httpMaximumConnectionsPerHost =
+            WebDAVUploadSchedulingPolicy.maximumLANHTTPConnections
+        configuration.timeoutIntervalForRequest = 90
+        configuration.timeoutIntervalForResource = 60 * 60 * 24
+        let queue = OperationQueue()
+        queue.name = "FileMann.WebDAV.Foreground"
+        queue.maxConcurrentOperationCount = 1
+        return URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+    }
+
     private func descriptor(for task: URLSessionTask) -> BackgroundUploadDescriptor? {
         guard let value = task.taskDescription,
               let data = value.data(using: .utf8) else {
             return nil
         }
         return try? JSONDecoder().decode(BackgroundUploadDescriptor.self, from: data)
-    }
-
-    private func postFailure(taskID: UUID, message: String) {
-        // A callback may arrive before any SwiftUI view model or observer
-        // exists after an iOS system relaunch.
-        try? WebDAVBackgroundReceiptStore.save(
-            .failed(taskID: taskID, message: message)
-        )
-        NotificationCenter.default.post(
-            name: .fileMannWebDAVFailed,
-            object: nil,
-            userInfo: [
-                "taskID": taskID,
-                "message": message
-            ]
-        )
     }
 
     private func handleChallenge(
@@ -374,7 +472,8 @@ extension WebDAVBackgroundUploadManager: URLSessionTaskDelegate, URLSessionDeleg
             userInfo: [
                 "taskID": descriptor.taskID,
                 "sent": totalBytesSent,
-                "expected": max(totalBytesExpectedToSend, descriptor.expectedBytes)
+                "expected": max(totalBytesExpectedToSend, descriptor.expectedBytes),
+                "attemptID": descriptor.attemptID as Any
             ]
         )
     }
@@ -385,101 +484,87 @@ extension WebDAVBackgroundUploadManager: URLSessionTaskDelegate, URLSessionDeleg
         didCompleteWithError error: Error?
     ) {
         guard let descriptor = descriptor(for: task) else { return }
-
-        if let error {
-            postFailure(taskID: descriptor.taskID, message: error.localizedDescription)
-            return
-        }
-
-        if let response = task.response as? HTTPURLResponse,
-           response.statusCode == 403 {
-            let path = descriptor.partialPath.hasPrefix("/")
-                ? descriptor.partialPath
-                : "/\(descriptor.partialPath)"
-            let endpoint = TaskStore.loadSettings().webDAVTitle(
-                for: descriptor.baseURLString
-            )
-            postFailure(
-                taskID: descriptor.taskID,
-                message:
-                    "WebDAV（\(endpoint)）拒绝上传临时文件（PUT，HTTP 403）：\(path)。请检查归档路径、写入权限和远程代理规则。"
-            )
-            return
-        }
-
-        if let response = task.response as? HTTPURLResponse,
-           [409, 412].contains(response.statusCode) {
-            postFailure(
-                taskID: descriptor.taskID,
-                message: "NAS 已存在同名文件（HTTP \(response.statusCode)），已阻止覆盖；请重新命名后重试"
-            )
-            return
-        }
-
-        guard let response = task.response as? HTTPURLResponse,
-              (200...299).contains(response.statusCode) else {
-            let status = (task.response as? HTTPURLResponse)?.statusCode ?? -1
-            postFailure(
-                taskID: descriptor.taskID,
-                message: status >= 300 && status < 400
-                    ? "WebDAV PUT 返回重定向 HTTP \(status)；请修正真正的写入 URL，未确认归档"
-                    : (status >= 0 ? "HTTP \(status)" : "上传未收到有效响应")
-            )
-            return
-        }
-
         pendingFinalizations.enter()
         markFinalizing(descriptor.taskID, active: true)
+        let handoff = wasHandoff(descriptor)
+        let status = (task.response as? HTTPURLResponse)?.statusCode
+
         Task {
-            defer {
-                markFinalizing(descriptor.taskID, active: false)
-                pendingFinalizations.leave()
-            }
-            do {
-                let settings = TaskStore.loadSettings()
-                let password = KeychainStore.loadWebDAVPassword()
-
-                // Never silently validate a file on a different endpoint:
-                // LAN and WAN WebDAV can expose different share-root paths.
-                let service = try WebDAVArchiveService(
-                    settings: settings,
-                    password: password,
-                    baseURLString: descriptor.baseURLString
+            let receipt: WebDAVBackgroundReceipt
+            if let error {
+                receipt = .failed(
+                    taskID: descriptor.taskID,
+                    message: handoff ? "前台传输切换为系统后台" : error.localizedDescription,
+                    attemptID: descriptor.attemptID,
+                    retryable: handoff || TransferExecutionPolicy.isRetryableNetwork(error),
+                    handoff: handoff
                 )
-                let result = try await service.finalizeBackgroundUpload(
-                    partialPath: descriptor.partialPath,
-                    finalPath: descriptor.finalPath,
-                    expectedBytes: descriptor.expectedBytes,
-                    uploadMode: descriptor.uploadMode ?? .atomicMove
-                )
-
-                // The journal is written BEFORE the in-process notification.
-                // If iOS suspends the app before its ViewModel processes the
-                // callback, the verified result survives the next launch.
-                try WebDAVBackgroundReceiptStore.save(
-                    .verified(
+            } else if let status, (200...299).contains(status) {
+                do {
+                    let service = try WebDAVArchiveService(
+                        settings: TaskStore.loadSettings(),
+                        password: KeychainStore.loadWebDAVPassword(),
+                        baseURLString: descriptor.baseURLString
+                    )
+                    let result = try await service.finalizeBackgroundUpload(
+                        partialPath: descriptor.partialPath,
+                        finalPath: descriptor.finalPath,
+                        expectedBytes: descriptor.expectedBytes,
+                        uploadMode: descriptor.uploadMode ?? .atomicMove
+                    )
+                    receipt = .verified(
                         taskID: descriptor.taskID,
                         endpoint: descriptor.baseURLString,
                         path: result.remotePath,
-                        size: result.remoteSize
+                        size: result.remoteSize,
+                        attemptID: descriptor.attemptID
                     )
-                )
-                NotificationCenter.default.post(
-                    name: .fileMannWebDAVCompleted,
-                    object: nil,
-                    userInfo: [
-                        "taskID": descriptor.taskID,
-                        "remotePath": result.remotePath,
-                        "remoteSize": result.remoteSize,
-                        "remoteEndpointURL": descriptor.baseURLString
-                    ]
-                )
-            } catch {
-                postFailure(
+                } catch {
+                    let retryable: Bool
+                    if let dav = error as? WebDAVArchiveError {
+                        switch dav {
+                        case .unexpectedStatus(let code):
+                            retryable = TransferExecutionPolicy.isRetryableHTTP(code)
+                        case .remoteFileNotListed, .remoteFileSizeMismatch,
+                             .remoteVerificationFailed:
+                            retryable = true
+                        default: retryable = false
+                        }
+                    } else {
+                        retryable = TransferExecutionPolicy.isRetryableNetwork(error)
+                    }
+                    receipt = .failed(
+                        taskID: descriptor.taskID,
+                        message: "目标文件尚未确认：" + error.localizedDescription,
+                        attemptID: descriptor.attemptID, retryable: retryable
+                    )
+                }
+            } else {
+                let code = status ?? -1
+                receipt = .failed(
                     taskID: descriptor.taskID,
-                    message: "原始上传端点的目标目录尚未确认文件，已禁止跨端点误判：\(error.localizedDescription)"
+                    message: [409, 412].contains(code)
+                        ? "NAS 已有同名文件，已阻止覆盖"
+                        : "WebDAV PUT 失败：HTTP \(code)",
+                    attemptID: descriptor.attemptID,
+                    retryable: TransferExecutionPolicy.isRetryableHTTP(code)
                 )
             }
+
+            // Never treat the delegate's HTTP result as durable success
+            // until its exact-attempt receipt is atomically committed.
+            do {
+                try WebDAVBackgroundReceiptStore.save(receipt)
+            } catch {
+                NSLog("FileMann receipt write failed: %@", error.localizedDescription)
+            }
+            // Remove ownership before requesting another scheduling pass.
+            self.finishSubmission(descriptor)
+            NotificationCenter.default.post(
+                name: receipt.outcome == .verified
+                    ? .fileMannWebDAVCompleted : .fileMannWebDAVFailed,
+                object: nil, userInfo: ["taskID": descriptor.taskID]
+            )
         }
     }
 

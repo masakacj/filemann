@@ -24,6 +24,7 @@ targets:
         embed: true
       - target: FileMannShare
         embed: true
+      - sdk: libsqlite3.tbd
     preBuildScripts:
       - name: Generate RGB App Icon
         script: |
@@ -83,6 +84,7 @@ targets:
       - path: FileMannShare
       - path: Shared/FileMannShareGroup.swift
       - path: Shared/FileMannShareFileNaming.swift
+      - path: Shared/FileMannShareImportAudit.swift
       - path: Shared/FileMannMediaRepresentation.swift
     settings:
       base:

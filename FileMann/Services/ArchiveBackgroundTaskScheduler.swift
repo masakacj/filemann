@@ -100,36 +100,26 @@ enum ArchiveBackgroundTaskScheduler {
             return
         }
 
-        // Replacing an older pending request is deliberate: there must be
-        // at most one request of either kind, not a new request per file.
-        BGTaskScheduler.shared.cancel(
-            taskRequestWithIdentifier: refreshIdentifier
-        )
-        BGTaskScheduler.shared.cancel(
-            taskRequestWithIdentifier: processingIdentifier
-        )
-
-        let refresh = BGAppRefreshTaskRequest(
-            identifier: refreshIdentifier
-        )
-        refresh.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
-
-        let processing = BGProcessingTaskRequest(
-            identifier: processingIdentifier
-        )
-        processing.requiresNetworkConnectivity = true
-        processing.requiresExternalPower = false
-        processing.earliestBeginDate = Date(timeIntervalSinceNow: 10 * 60)
-
-        do {
-            try BGTaskScheduler.shared.submit(refresh)
-        } catch {
-            NSLog("FileMann app refresh scheduling: %@", error.localizedDescription)
-        }
-        do {
-            try BGTaskScheduler.shared.submit(processing)
-        } catch {
-            NSLog("FileMann BGProcessing scheduling: %@", error.localizedDescription)
+        // Keep an already queued system wake instead of postponing it after every callback.
+        BGTaskScheduler.shared.getPendingTaskRequests { requests in
+            let identifiers = Set(requests.map(\.identifier))
+            Task { @MainActor in
+                guard TaskStore.shouldResumeArchive() else { return }
+                if !identifiers.contains(refreshIdentifier) {
+                    let request = BGAppRefreshTaskRequest(identifier: refreshIdentifier)
+                    request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+                    do { try BGTaskScheduler.shared.submit(request) }
+                    catch { NSLog("FileMann app refresh scheduling: %@", error.localizedDescription) }
+                }
+                if !identifiers.contains(processingIdentifier) {
+                    let request = BGProcessingTaskRequest(identifier: processingIdentifier)
+                    request.requiresNetworkConnectivity = true
+                    request.requiresExternalPower = false
+                    request.earliestBeginDate = Date(timeIntervalSinceNow: 10 * 60)
+                    do { try BGTaskScheduler.shared.submit(request) }
+                    catch { NSLog("FileMann BGProcessing scheduling: %@", error.localizedDescription) }
+                }
+            }
         }
     }
 

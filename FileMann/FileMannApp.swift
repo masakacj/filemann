@@ -62,7 +62,7 @@ struct FileMannApp: App {
                         viewModel.importShareInbox()
                         viewModel.resumeOnForegroundIfNeeded()
                     } else if phase == .background {
-                        ArchiveBackgroundTaskScheduler.scheduleIfNeeded()
+                        viewModel.enterBackground()
                     }
                 }
                 .task {

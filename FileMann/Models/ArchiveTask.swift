@@ -60,6 +60,13 @@ struct ArchiveTask: Identifiable, Codable, Equatable {
     var remoteEndpointURL: String?
     /// Proposed file location, retained even when final verification fails.
     var attemptedRemotePath: String?
+    /// Each actual submission owns one durable attempt. Late callbacks
+    /// from earlier retries must never overwrite the current attempt.
+    var uploadAttemptID: UUID?
+    var uploadLane: TransferUploadLane?
+    var retryCount: Int?
+    var nextRetryAt: Date?
+    var lastAppliedReceiptAt: Date?
     /// Set only after the file appears in the actual parent's Depth:1 listing.
     var verifiedAt: Date?
     var completionKind: ArchiveCompletionKind?

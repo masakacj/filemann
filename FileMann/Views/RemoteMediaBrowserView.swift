@@ -200,15 +200,27 @@ struct RemoteMediaBrowserView: View {
 
         } else {
             ScrollView {
-                LazyVGrid(
-                    columns: columns,
-                    spacing: 24
-                ) {
-                    ForEach(viewModel.entries) { entry in
-                        cell(entry)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(
+                        "当前目录：\(viewModel.entries.count) 项" +
+                        (viewModel.otherFileCount > 0
+                            ? " · \(viewModel.otherFileCount) 项无法预览，仍完整列出"
+                            : "")
+                    )
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.gray)
+                    .padding(.horizontal, 20)
+
+                    LazyVGrid(
+                        columns: columns,
+                        spacing: 24
+                    ) {
+                        ForEach(viewModel.entries) { entry in
+                            cell(entry)
+                        }
                     }
+                    .padding(.horizontal, 20)
                 }
-                .padding(.horizontal, 20)
                 .padding(.top, 18)
                 .padding(.bottom, 36)
             }
@@ -307,12 +319,17 @@ struct RemoteMediaBrowserView: View {
             }
         } label: {
             VStack(spacing: 9) {
-                if entry.kind == .folder {
-                    Image(systemName: "folder")
+                if entry.kind == .folder || entry.kind == .other {
+                    Image(
+                        systemName: entry.kind == .folder
+                            ? "folder" : "doc"
+                    )
                         .resizable()
                         .scaledToFit()
                         .fontWeight(.ultraLight)
-                        .foregroundStyle(.yellow)
+                        .foregroundStyle(
+                            entry.kind == .folder ? .yellow : .gray
+                        )
                         .padding(.horizontal, 8)
                         .frame(
                             maxWidth: .infinity,
