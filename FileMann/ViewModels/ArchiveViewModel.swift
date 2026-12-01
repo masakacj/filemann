@@ -18,6 +18,7 @@ final class ArchiveViewModel: ObservableObject {
     @Published var isShowingFolderPicker = false
     @Published var isShowingSettings = false
     @Published var isShowingDuplicateReview = false
+    @Published var isRecoveringShareFilenames = false
     @Published var statusMessage: String?
     @Published var connectionTestMessage: String?
     @Published var bytesPerSecond: Double = 0
@@ -694,6 +695,85 @@ final class ArchiveViewModel: ObservableObject {
         persistTasks()
         persistDuplicates()
         statusMessage = "归档文件名已改为 \(remoteName)，相册原件不受影响"
+    }
+
+    /// Match user-reselected Photos originals to old pending share files
+    /// without creating new upload tasks or guessing from filenames/dates.
+    /// Compare complete SHA-256 and exact byte count off the main actor.
+    func recoverPendingSharedFilenames(
+        from selected: [PhotoFilenameRecoveryCandidate],
+        unavailable: Int
+    ) {
+        guard !isRecoveringShareFilenames else { return }
+        guard !selected.isEmpty else {
+            statusMessage = "所选照片无法读取原文件名；请确认相册访问权限及原格式"
+            return
+        }
+        let snapshots = tasks.filter {
+            $0.isShareStaging == true &&
+            $0.needsShareFilenameDecision &&
+            [.queued, .failed, .missingSource].contains($0.state)
+        }
+        guard !snapshots.isEmpty else {
+            statusMessage = "队列中没有需要恢复原名的文件"
+            return
+        }
+
+        isRecoveringShareFilenames = true
+        statusMessage = "正在逐字节核对相册原件与 \(snapshots.count) 项待命名文件…"
+        Task { @MainActor [weak self] in
+            let identified: [(UUID, String)] = await Task.detached(
+                priority: .userInitiated
+            ) {
+                var result: [(UUID, String)] = []
+                for snapshot in snapshots {
+                    guard selected.contains(where: {
+                        $0.byteCount == snapshot.fileSize
+                    }) else { continue }
+                    var stale = false
+                    guard let url = try? URL(
+                        resolvingBookmarkData: snapshot.bookmark,
+                        options: [],
+                        relativeTo: nil,
+                        bookmarkDataIsStale: &stale
+                    ), let digest = try? ArchiveSourceFingerprint.sha256(
+                        of: url, expectedBytes: snapshot.fileSize
+                    ) else { continue }
+                    if let name = PhotoFilenameRecoveryPolicy.uniquelyMatchingName(
+                        byteCount: snapshot.fileSize,
+                        sha256: digest,
+                        candidates: selected
+                    ) {
+                        result.append((snapshot.id, name))
+                    }
+                }
+                return result
+            }.value
+
+            guard let self else { return }
+            defer { self.isRecoveringShareFilenames = false }
+            var restored = 0
+            for (taskID, filename) in identified {
+                guard let task = self.tasks.first(where: {
+                    $0.id == taskID && $0.needsShareFilenameDecision
+                }) else { continue }
+                self.renameQueuedSharedMedia(task, to: filename)
+                if let index = self.tasks.firstIndex(where: { $0.id == taskID }),
+                   self.tasks[index].displayName == filename {
+                    self.tasks[index].shareFilenameDecision = .original
+                    self.tasks[index].errorMessage =
+                        "已逐字节匹配系统相册原件并恢复原文件名"
+                    restored += 1
+                }
+            }
+            self.persistTasks()
+            self.statusMessage =
+                "已按文件内容恢复 \(restored) 项相册原名；" +
+                "\(max(0, snapshots.count - restored)) 项仍待确认。" +
+                (unavailable > 0
+                    ? "另外 \(unavailable) 项所选原件未能读取可靠文件名。"
+                    : "")
+        }
     }
 
     /// Explicit consent to use the temporary filename. The NAS collision
