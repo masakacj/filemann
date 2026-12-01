@@ -239,7 +239,9 @@ final class ArchiveViewModel: ObservableObject {
                 task.isShareStaging = true
                 task.shareSelectionIndex = metadata?.selectionIndex
                 task.shareFilenameDecision = requiresNaming
-                    ? .pending : .original
+                    ? .pending
+                    : (metadata?.inferredExtension == true
+                        ? .inferred : .original)
                 tasks.append(task)
                 added += 1
             } catch {
