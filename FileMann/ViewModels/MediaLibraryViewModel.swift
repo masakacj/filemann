@@ -29,6 +29,7 @@ final class MediaLibraryViewModel: ObservableObject {
     @Published var externalFolderError: String?
 
     private var lastGeneration = -1
+    private var loadToken = LatestLoadToken()
 
     func refresh(force: Bool = false) {
         let generation = FileMannShared.currentGeneration()
@@ -39,6 +40,7 @@ final class MediaLibraryViewModel: ObservableObject {
         }
 
         lastGeneration = generation
+        let requestID = loadToken.begin()
         isLoading = true
         errorMessage = nil
 
@@ -50,6 +52,10 @@ final class MediaLibraryViewModel: ObservableObject {
                     try Self.scanLibrary()
                 }.value
 
+                // A previous scan may finish after a newer import /
+                // directory switch; it must not restore a stale 150-item
+                // result over a current 156-item inventory.
+                guard loadToken.isCurrent(requestID) else { return }
                 items = snapshot.items
                 selectedIDs.formIntersection(
                     Set(snapshot.items.map(\.id))
@@ -65,10 +71,13 @@ final class MediaLibraryViewModel: ObservableObject {
                         "外部文件夹不可用：\(externalError)。可在“更多”中重新选择。"
                 }
             } catch {
+                guard loadToken.isCurrent(requestID) else { return }
                 errorMessage = error.localizedDescription
                 items = []
             }
-            isLoading = false
+            if loadToken.isCurrent(requestID) {
+                isLoading = false
+            }
         }
     }
 
