@@ -1,9 +1,22 @@
 import Foundation
 
+struct MediaLibraryScanSummary: Equatable {
+    let sourceEntries: Int
+    let supportedEntries: Int
+    let duplicatePaths: Int
+
+    var omittedEntries: Int {
+        max(0, sourceEntries - supportedEntries + duplicatePaths)
+    }
+}
+
 private struct MediaLibraryScanResult: Sendable {
     let items: [MediaItem]
     let externalFolderName: String?
     let externalError: String?
+    let sourceEntries: Int
+    let supportedEntries: Int
+    let duplicatePaths: Int
 }
 
 @MainActor
@@ -17,6 +30,10 @@ final class MediaLibraryViewModel: ObservableObject {
     }
 
     @Published var items: [MediaItem] = []
+    @Published var lastScanSummary = MediaLibraryScanSummary(
+        sourceEntries: 0, supportedEntries: 0,
+        duplicatePaths: 0
+    )
     @Published var selectedIDs: Set<String> = []
     @Published var isSelectionMode = false
     @Published var isLoading = false
@@ -57,6 +74,11 @@ final class MediaLibraryViewModel: ObservableObject {
                 // result over a current 156-item inventory.
                 guard loadToken.isCurrent(requestID) else { return }
                 items = snapshot.items
+                lastScanSummary = MediaLibraryScanSummary(
+                    sourceEntries: snapshot.sourceEntries,
+                    supportedEntries: snapshot.supportedEntries,
+                    duplicatePaths: snapshot.duplicatePaths
+                )
                 selectedIDs.formIntersection(
                     Set(snapshot.items.map(\.id))
                 )
@@ -252,9 +274,9 @@ final class MediaLibraryViewModel: ObservableObject {
             }
         }
 
+        let supportedItems = urls.compactMap(MediaItem.init(url:))
         var seen: Set<String> = []
-        let uniqueItems = urls
-            .compactMap(MediaItem.init(url:))
+        let uniqueItems = supportedItems
             .filter { item in
                 seen.insert(
                     item.url.standardizedFileURL.path
@@ -271,7 +293,10 @@ final class MediaLibraryViewModel: ObservableObject {
         return MediaLibraryScanResult(
             items: items,
             externalFolderName: externalName,
-            externalError: externalError
+            externalError: externalError,
+            sourceEntries: urls.count,
+            supportedEntries: supportedItems.count,
+            duplicatePaths: supportedItems.count - uniqueItems.count
         )
     }
 
