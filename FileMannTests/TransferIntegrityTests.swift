@@ -3,6 +3,21 @@ import XCTest
 @testable import FileMann
 
 final class TransferIntegrityTests: XCTestCase {
+    func testMediaFolderReports156SourceEntriesBut150VisibleMedia() {
+        let report = MediaLibraryScanSummary(
+            sourceEntries: 156,
+            supportedEntries: 150,
+            duplicatePaths: 0
+        )
+        XCTAssertEqual(report.omittedEntries, 6)
+        let duplicatePaths = MediaLibraryScanSummary(
+            sourceEntries: 156,
+            supportedEntries: 156,
+            duplicatePaths: 6
+        )
+        XCTAssertEqual(duplicatePaths.omittedEntries, 6)
+    }
+
     func testStaleScanCannotOverwriteNewerDirectorySnapshot() {
         var gate = LatestLoadToken()
         let previous150 = gate.begin()
