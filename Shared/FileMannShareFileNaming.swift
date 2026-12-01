@@ -49,6 +49,22 @@ enum FileMannShareFileNaming {
         throw NameError.originalFilenameUnavailable
     }
 
+    /// An NSExtensionItem title refers to a file only when the sender
+    /// supplied a single attachment and the title resembles a complete
+    /// media filename. Captions such as "3 Photos" are never treated as
+    /// original filenames.
+    static func filenameHintFromShareTitle(_ title: String?) -> String? {
+        guard let title,
+              title.count <= 255,
+              !title.contains("\n"),
+              let value = try? validatedOriginal(title) else { return nil }
+        let ext = (value as NSString).pathExtension.lowercased()
+        return [
+            "heic", "heif", "jpg", "jpeg",
+            "png", "mov", "mp4", "m4v"
+        ].contains(ext) ? value : nil
+    }
+
     /// Disallow synthetic fallback names produced by older releases.
     /// Existing completed uploads remain untouched; pending shares without
     /// a known original must be renamed by the user or reimported.
