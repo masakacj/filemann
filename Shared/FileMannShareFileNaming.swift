@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import UniformTypeIdentifiers
 
 /// The App Group staging name is private. The NAS name must be the exact
@@ -48,6 +49,22 @@ enum FileMannShareFileNaming {
         throw NameError.originalFilenameUnavailable
     }
 
+    /// An NSExtensionItem title refers to a file only when the sender
+    /// supplied a single attachment and the title resembles a complete
+    /// media filename. Captions such as "3 Photos" are never treated as
+    /// original filenames.
+    static func filenameHintFromShareTitle(_ title: String?) -> String? {
+        guard let title,
+              title.count <= 255,
+              !title.contains("\n"),
+              let value = try? validatedOriginal(title) else { return nil }
+        let ext = (value as NSString).pathExtension.lowercased()
+        return [
+            "heic", "heif", "jpg", "jpeg",
+            "png", "mov", "mp4", "m4v"
+        ].contains(ext) ? value : nil
+    }
+
     /// Disallow synthetic fallback names produced by older releases.
     /// Existing completed uploads remain untouched; pending shares without
     /// a known original must be renamed by the user or reimported.
@@ -72,7 +89,7 @@ enum FileMannShareFileNaming {
         let generic: Set<String> = [
             "shared-media", "shared_media", "sharedmedia",
             "image", "video", "movie", "file", "media",
-            "fullsizeoutput", "tmp", "temporary",
+            "fullsizeoutput", "fullsizerender", "tmp", "temporary",
             "temporary-file", "temp", "untitled"
         ]
         if generic.contains(stem) || UUID(uuidString: stem) != nil {
@@ -111,7 +128,159 @@ enum FileMannShareFileNaming {
     struct StagedMetadata: Codable, Equatable {
         let selectionIndex: Int
         let needsFilenameDecision: Bool
+        // Optional to keep sidecars from earlier versions readable.
+        let inferredExtension: Bool?
     }
+
+    /// iOS Photos sometimes passes `IMG_0123` with no extension despite
+    /// retaining the complete name in PHAssetResource. An exact basename
+    /// plus a positively known media representation can restore a usable
+    /// name without guessing the item identity or converting its contents.
+    struct ResolvedShareName: Equatable {
+        let value: String
+        let inferredExtension: Bool
+    }
+
+    private static func inferredExtension(
+        typeIdentifier: String,
+        signature: FileMannMediaRepresentation.FileSignature
+    ) -> String? {
+        switch signature {
+        case .heic: return "HEIC"
+        case .jpeg: return "JPG"
+        case .png: return "PNG"
+        case .other:
+            switch typeIdentifier {
+            case UTType.quickTimeMovie.identifier:
+                return "MOV"
+            case UTType.mpeg4Movie.identifier:
+                return "MP4"
+            default:
+                // Generic public.movie does not tell MOV from MP4.
+                return nil
+            }
+        }
+    }
+
+    private static func hasMatchingFormat(
+        _ name: String,
+        typeIdentifier: String,
+        signature: FileMannMediaRepresentation.FileSignature
+    ) -> Bool {
+        let ext = (name as NSString).pathExtension.lowercased()
+        switch signature {
+        case .heic: return ext == "heic" || ext == "heif"
+        case .jpeg: return ext == "jpg" || ext == "jpeg"
+        case .png: return ext == "png"
+        case .other:
+            guard let type = UTType(typeIdentifier),
+                  type.conforms(to: .movie) ||
+                    type.conforms(to: .video) else {
+                return false
+            }
+            let expected = inferredExtension(
+                typeIdentifier: typeIdentifier,
+                signature: signature
+            )?.lowercased()
+            if let expected { return ext == expected }
+            // Generic public.movie identifies a video but not a
+            // container extension. Trust an already supplied complete
+            // MOV/MP4/M4V filename; just do not infer a missing suffix.
+            return ["mov", "mp4", "m4v"].contains(ext)
+        }
+    }
+
+    /// Accept a *file* name from ImageIO only when a file itself has
+    /// embedded it. EXIF capture dates and image captions are not names.
+    private static func embeddedDocumentFilename(
+        at url: URL,
+        signature: FileMannMediaRepresentation.FileSignature
+    ) -> String? {
+        guard signature != .other,
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(
+                  source, 0, nil
+              ) as? [String: Any],
+              let tiff = properties[
+                  kCGImagePropertyTIFFDictionary as String
+              ] as? [String: Any] else {
+            return nil
+        }
+        return tiff[kCGImagePropertyTIFFDocumentName as String] as? String
+    }
+
+    static func resolveStagedName(
+        suggestedName: String?,
+        sourceFilename: String?,
+        typeIdentifier: String,
+        signature: FileMannMediaRepresentation.FileSignature,
+        embeddedFilename: String? = nil
+    ) -> ResolvedShareName? {
+        // A true file URL with the same format is the strongest evidence
+        // when the suggested display name denotes a converted variant.
+        let source = try? validatedOriginal(sourceFilename)
+        let suggested = try? validatedOriginal(suggestedName)
+        let embedded = try? validatedOriginal(embeddedFilename)
+        let candidates = [source, suggested, embedded]
+
+        if let source,
+           hasMatchingFormat(
+               source, typeIdentifier: typeIdentifier, signature: signature
+           ),
+           // A real source filename wins only when the provider name has
+           // a different format. Otherwise Photos' suggested name is
+           // typically closer to the original displayed filename.
+           suggested == nil || (suggested != nil &&
+               !hasMatchingFormat(
+                   suggested!, typeIdentifier: typeIdentifier,
+                   signature: signature
+               )) {
+            return ResolvedShareName(
+                value: source, inferredExtension: false
+            )
+        }
+
+        for candidate in [suggested, source, embedded] {
+            if let candidate,
+               hasMatchingFormat(
+                   candidate, typeIdentifier: typeIdentifier,
+                   signature: signature
+               ) {
+                return ResolvedShareName(
+                    value: candidate, inferredExtension: false
+                )
+            }
+        }
+
+        guard let ext = inferredExtension(
+            typeIdentifier: typeIdentifier, signature: signature
+        ) else { return nil }
+
+        // A credible extensionless basename can be recovered even if the
+        // URLSession source was renamed to a UUID-like temporary filename.
+        // If a provider suggested a JPG for actual HEIC bytes, retain
+        // only its non-generic stem, not the wrong extension.
+        for candidate in [suggested, embedded, source] {
+            guard let candidate else { continue }
+            let suffix = (candidate as NSString).pathExtension
+            // Only use a known original basename, not an unrelated file
+            // type or a title that happens to contain a dot.
+            guard suffix.isEmpty || [
+                "heic", "heif", "jpg", "jpeg", "png",
+                "mov", "mp4", "m4v"
+            ].contains(suffix.lowercased()) else { continue }
+            let stem = suffix.isEmpty
+                ? candidate : (candidate as NSString).deletingPathExtension
+            guard let validStem = try? validatedOriginal(stem),
+                  !validStem.isEmpty else { continue }
+            return ResolvedShareName(
+                value: validStem + "." + ext,
+                inferredExtension: true
+            )
+        }
+        return nil
+    }
+
 
     static func metadataURL(for stagedFile: URL) -> URL {
         stagedFile.appendingPathExtension("filemann-share.json")
@@ -160,52 +329,23 @@ enum FileMannShareFileNaming {
                 typeIdentifier: typeIdentifier,
                 suggestedName: suggestedName
             )
-        let filename: String
-        let unresolved: Bool
-
-        do {
-            let suggestedCandidate = try preferredName(
-                suggestedName: suggestedName,
-                sourceFilename: sourceURL.lastPathComponent,
-                typeIdentifier: typeIdentifier
+        // For many iOS Photos shares suggestedName is nil, extensionless
+        // or "shared-media.mp4" even though Photos stores an original name.
+        // Try exact provided names, ImageIO DocumentName and finally a
+        // proven basename + actual format; never guess from selection order.
+        let resolved = resolveStagedName(
+            suggestedName: suggestedName,
+            sourceFilename: sourceURL.lastPathComponent,
+            typeIdentifier: typeIdentifier,
+            signature: signature,
+            embeddedFilename: embeddedDocumentFilename(
+                at: sourceURL, signature: signature
             )
-            if signature == .heic {
-                // Photos can claim JPG as its preferred display name even
-                // while the requested provider supplies actual HEIC bytes.
-                // A credible file URL with a HEIC original filename wins.
-                let sourceCandidate = try? preferredName(
-                    suggestedName: nil,
-                    sourceFilename: sourceURL.lastPathComponent,
-                    typeIdentifier: typeIdentifier
-                )
-                let sourceExt = ((sourceCandidate ?? "") as NSString)
-                    .pathExtension.lowercased()
-                let useSource = sourceExt == "heic" ||
-                    sourceExt == "heif"
-                let candidate = useSource
-                    ? sourceCandidate! : suggestedCandidate
-                let ext = (candidate as NSString).pathExtension.lowercased()
-                guard ext == "heic" || ext == "heif" else {
-                    throw NameError.originalFilenameUnavailable
-                }
-                filename = candidate
-            } else {
-                filename = suggestedCandidate
-            }
-            unresolved = false
-        } catch NameError.originalFilenameUnavailable {
-            filename = temporaryPlaceholder(
-                for: typeIdentifier,
-                actualFormat: signature
-            )
-            unresolved = true
-        } catch NameError.invalidOriginalFilename {
-            filename = temporaryPlaceholder(
-                for: typeIdentifier,
-                actualFormat: signature
-            )
-            unresolved = true
-        }
+        )
+        let filename = resolved?.value ?? temporaryPlaceholder(
+            for: typeIdentifier, actualFormat: signature
+        )
+        let unresolved = resolved == nil
 
         let staged = try stage(
             sourceURL: sourceURL,
@@ -216,7 +356,8 @@ enum FileMannShareFileNaming {
         do {
             let metadata = StagedMetadata(
                 selectionIndex: selectionIndex,
-                needsFilenameDecision: unresolved
+                needsFilenameDecision: unresolved,
+                inferredExtension: resolved?.inferredExtension
             )
             try JSONEncoder().encode(metadata).write(
                 to: metadataURL(for: staged),

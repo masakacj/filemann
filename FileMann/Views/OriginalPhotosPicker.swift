@@ -60,22 +60,10 @@ struct OriginalPhotosPicker: UIViewControllerRepresentable {
         private func originalFilenameIfAccessible(
             for result: PHPickerResult
         ) -> String? {
-            let authorization = PHPhotoLibrary.authorizationStatus(
-                for: .readWrite
+            PhotoAssetFilenameResolver.originalFilename(
+                assetIdentifier: result.assetIdentifier,
+                provider: result.itemProvider
             )
-            guard authorization == .authorized ||
-                    authorization == .limited,
-                  let identifier = result.assetIdentifier,
-                  let asset = PHAsset.fetchAssets(
-                    withLocalIdentifiers: [identifier],
-                    options: nil
-                  ).firstObject else {
-                return nil
-            }
-            let resources = PHAssetResource.assetResources(for: asset)
-            return resources.first(where: {
-                $0.type == .photo || $0.type == .video
-            })?.originalFilename
         }
 
         func picker(
