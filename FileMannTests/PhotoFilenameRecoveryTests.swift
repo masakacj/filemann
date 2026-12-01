@@ -54,6 +54,19 @@ final class PhotoFilenameRecoveryTests: XCTestCase {
         ))
     }
 
+    func testTwoPendingFilesWithSameBytesAreNotAutoAssignedOneName() {
+        let digest = Data(SHA256.hash(data: Data("identical".utf8)))
+        let candidates = [
+            (taskID: UUID(), name: "IMG_1111.HEIC", sha256: digest),
+            (taskID: UUID(), name: "IMG_1111.HEIC", sha256: digest)
+        ]
+        XCTAssertTrue(
+            PhotoFilenameRecoveryPolicy.uniquePendingMatches(
+                candidates
+            ).isEmpty
+        )
+    }
+
     func testGeneratedPhotosPlaceholdersNotAcceptedAsOriginal() {
         let digest = Data(SHA256.hash(data: Data("X".utf8)))
         XCTAssertNil(PhotoFilenameRecoveryPolicy.uniquelyMatchingName(
