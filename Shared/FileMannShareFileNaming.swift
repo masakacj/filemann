@@ -173,12 +173,20 @@ enum FileMannShareFileNaming {
         case .jpeg: return ext == "jpg" || ext == "jpeg"
         case .png: return ext == "png"
         case .other:
+            guard let type = UTType(typeIdentifier),
+                  type.conforms(to: .movie) ||
+                    type.conforms(to: .video) else {
+                return false
+            }
             let expected = inferredExtension(
                 typeIdentifier: typeIdentifier,
                 signature: signature
             )?.lowercased()
             if let expected { return ext == expected }
-            return false
+            // Generic public.movie identifies a video but not a
+            // container extension. Trust an already supplied complete
+            // MOV/MP4/M4V filename; just do not infer a missing suffix.
+            return ["mov", "mp4", "m4v"].contains(ext)
         }
     }
 
