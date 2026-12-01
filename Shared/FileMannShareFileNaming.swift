@@ -89,7 +89,7 @@ enum FileMannShareFileNaming {
         let generic: Set<String> = [
             "shared-media", "shared_media", "sharedmedia",
             "image", "video", "movie", "file", "media",
-            "fullsizeoutput", "tmp", "temporary",
+            "fullsizeoutput", "fullsizerender", "tmp", "temporary",
             "temporary-file", "temp", "untitled"
         ]
         if generic.contains(stem) || UUID(uuidString: stem) != nil {
