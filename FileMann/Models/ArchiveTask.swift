@@ -30,6 +30,8 @@ enum ArchiveCompletionKind: String, Codable {
 /// Optional so tasks persisted by older FileMann releases decode unchanged.
 enum ShareFilenameDecision: String, Codable {
     case original
+    /// Photos provided a basename; extension was inferred from file type.
+    case inferred
     case pending
     case userRenamed
     case placeholderApproved
@@ -81,6 +83,9 @@ struct ArchiveTask: Identifiable, Codable, Equatable {
         }
         if completionKind == .alreadyOnNAS {
             return "复用 NAS 已有副本，未新增文件"
+        }
+        if state == .queued && shareFilenameDecision == .inferred {
+            return "文件名已由系统提示补全"
         }
         if state == .completed && verifiedAt == nil {
             return "旧版仅按大小判定，请重新核验实际路径"
