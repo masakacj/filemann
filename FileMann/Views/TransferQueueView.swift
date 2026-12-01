@@ -43,6 +43,19 @@ struct TransferQueueView: View {
         }.count
     }
 
+    private var displayedTasks: [ArchiveTask] {
+        if showOnlyUnnamed && model.unresolvedShareNamesCount > 0 {
+            return model.tasks.filter { $0.needsShareFilenameDecision }
+        }
+        return model.tasks
+    }
+
+    private var integrity: TransferIntegritySnapshot {
+        TransferIntegritySnapshot(
+            tasks: model.tasks, visibleCount: displayedTasks.count
+        )
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -180,7 +193,73 @@ struct TransferQueueView: View {
                     }
                 }
 
-                Section("任务列表（\(model.tasks.count)）") {
+                Section("数量核对") {
+                    LabeledContent(
+                        "队列总数 / 当前显示",
+                        value: "\(integrity.total) / \(integrity.visible)"
+                    )
+                    if integrity.hiddenByFilter > 0 {
+                        Label(
+                            "当前筛选隐藏了 \(integrity.hiddenByFilter) 项，" +
+                            "点击“显示全部”可查看所有队列记录",
+                            systemImage: "line.3.horizontal.decrease.circle"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    }
+                    Text(
+                        "NAS 已核验 \(integrity.verified) · 上传中 \(integrity.uploading) · " +
+                        "排队 \(integrity.queued) · 暂停 \(integrity.paused) · " +
+                        "失败/源缺失 \(integrity.failed + integrity.missingSource) · " +
+                        "待命名 \(integrity.awaitingFilename)"
+                    )
+                    .font(.caption.monospacedDigit())
+                    if integrity.duplicateIDs > 0 || !integrity.accounted {
+                        Label(
+                            "队列账本存在不一致或重复 ID，暂不建议清空任务",
+                            systemImage: "exclamationmark.triangle"
+                        )
+                        .foregroundStyle(.red)
+                        .font(.caption)
+                    }
+                    if let audit = model.lastShareImportAudit {
+                        LabeledContent(
+                            "最近一次系统分享实际交付",
+                            value: "\(audit.receivedCount) 项"
+                        )
+                        Text(
+                            "处理 \(audit.processedCount) · 暂存 \(audit.stagedCount) · " +
+                            "失败 \(audit.failedCount) · 不支持 \(audit.unsupportedCount) · " +
+                            "未处理 \(audit.unprocessedCount)" +
+                            (audit.finished ? " · 已结束" : " · 可能中断")
+                        )
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(
+                            audit.accountsForEveryProvider &&
+                                audit.finished ? .secondary : .orange
+                        )
+                        Text(
+                            "这里只统计 iOS 实际交给分享扩展的项目数。" +
+                            "若相册选了 156 项但系统只交付 150 项，" +
+                            "另外 6 项不会被伪装成已上传。"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    }
+                    let scan = model.lastShareInboxScan
+                    if scan.observedFiles > 0 {
+                        Text(
+                            "最近扫描暂存：发现 \(scan.observedFiles) · " +
+                            "新导入 \(scan.imported) · 已入队 \(scan.alreadyInQueue) · " +
+                            "无效 \(scan.emptyOrUnreadable) · " +
+                            "不支持 \(scan.unsupported) · 读取失败 \(scan.failedToImport)"
+                        )
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("任务列表（\(integrity.visible) / \(integrity.total)）") {
                     if model.unresolvedShareNamesCount > 0 {
                         VStack(alignment: .leading, spacing: 6) {
                             Button {
@@ -234,13 +313,7 @@ struct TransferQueueView: View {
                             )
                         )
                     }
-                    ForEach(
-                        showOnlyUnnamed && model.unresolvedShareNamesCount > 0
-                            ? model.tasks.filter {
-                                $0.needsShareFilenameDecision
-                            }
-                            : model.tasks
-                    ) { task in
+                    ForEach(displayedTasks) { task in
                         VStack(alignment: .leading, spacing: 7) {
                             HStack {
                                 Text(task.displayName)
