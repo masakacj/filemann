@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Photos
 
 /// Persisted archive queue, independent from which media tab is open.
 struct TransferQueueView: View {
@@ -10,6 +11,26 @@ struct TransferQueueView: View {
     @State private var renamingTask: ArchiveTask?
     @State private var filenameDraft = ""
     @State private var showOnlyUnnamed = false
+    @State private var isShowingFilenameRecoveryPicker = false
+    @State private var isRequestingPhotoNameAccess = false
+
+    private func beginPhotoFilenameRecovery() {
+        guard !isRequestingPhotoNameAccess else { return }
+        isRequestingPhotoNameAccess = true
+        Task { @MainActor in
+            defer { isRequestingPhotoNameAccess = false }
+            let permission = await PHPhotoLibrary.requestAuthorization(
+                for: .readWrite
+            )
+            guard permission == .authorized || permission == .limited else {
+                model.statusMessage =
+                    "未授权读取相册原名。可到 iPhone 设置 → FileMann → 照片" +
+                    "允许访问后再尝试；不会根据时间或照片序号猜名字。"
+                return
+            }
+            isShowingFilenameRecoveryPicker = true
+        }
+    }
 
     private var outstandingCount: Int {
         model.tasks.filter { task in
@@ -161,6 +182,33 @@ struct TransferQueueView: View {
 
                 Section("任务列表（\(model.tasks.count)）") {
                     if model.unresolvedShareNamesCount > 0 {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Button {
+                                beginPhotoFilenameRecovery()
+                            } label: {
+                                Label(
+                                    model.isRecoveringShareFilenames
+                                        ? "正在匹配相册原名…"
+                                        : "从相册匹配待命名文件的原名",
+                                    systemImage: "photo.badge.checkmark"
+                                )
+                            }
+                            .disabled(
+                                model.isRecoveringShareFilenames ||
+                                isRequestingPhotoNameAccess
+                            )
+                            .accessibilityIdentifier(
+                                "recover-pending-photos-filenames"
+                            )
+                            Text(
+                                "重新选中相册里的相同照片；仅当文件字节完全一致时，" +
+                                "恢复照片的原始文件名，不再重复创建上传任务。" +
+                                "需要允许读取所选相册原件。"
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+
                         HStack {
                             Label(
                                 "\(model.unresolvedShareNamesCount) 项待确认文件名",
@@ -288,6 +336,23 @@ struct TransferQueueView: View {
                     }
                 }
             }
+        }
+        .sheet(isPresented: $isShowingFilenameRecoveryPicker) {
+            PhotoFilenameRecoveryPicker(
+                onProgress: { current, total in
+                    model.statusMessage =
+                        "正在读取系统相册原件 \(current)/\(total)…"
+                },
+                onFinish: { candidates, unavailable in
+                    isShowingFilenameRecoveryPicker = false
+                    guard !candidates.isEmpty || unavailable > 0 else {
+                        return
+                    }
+                    model.recoverPendingSharedFilenames(
+                        from: candidates, unavailable: unavailable
+                    )
+                }
+            )
         }
         .sheet(isPresented: $isShowingOriginalPicker) {
             OriginalPhotosPicker(
