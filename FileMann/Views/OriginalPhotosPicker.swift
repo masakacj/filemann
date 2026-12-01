@@ -73,9 +73,21 @@ struct OriginalPhotosPicker: UIViewControllerRepresentable {
                 return nil
             }
             let resources = PHAssetResource.assetResources(for: asset)
-            return resources.first(where: {
-                $0.type == .photo || $0.type == .video
-            })?.originalFilename
+            let selectedType = FileMannMediaRepresentation
+                .preferredTypeIdentifier(
+                    from: result.itemProvider.registeredTypeIdentifiers
+                )
+            let isVideo = selectedType.flatMap(UTType.init)
+                .map { $0.conforms(to: .movie) || $0.conforms(to: .video) }
+                ?? asset.mediaType == .video
+            let matching: Set<PHAssetResourceType> = isVideo
+                ? [.video, .pairedVideo, .fullSizeVideo]
+                : [.photo, .fullSizePhoto, .alternatePhoto]
+            // A Live Photo has separate HEIC and MOV resources. Select the
+            // filename for the representation actually requested, not
+            // simply the first resource returned by Photos.
+            let chosen = resources.first { matching.contains($0.type) }
+            return chosen?.originalFilename
         }
 
         func picker(
