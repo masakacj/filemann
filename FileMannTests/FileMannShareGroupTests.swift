@@ -60,6 +60,99 @@ final class FileMannShareGroupTests: XCTestCase {
         )
     }
 
+    func testExtensionlessPhotosProviderNameRecoversActualHEICFormat() throws {
+        let header = Data(
+            [0, 0, 0, 24] + Array("ftypheic".utf8) +
+            Array(repeating: UInt8(0), count: 16)
+        )
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(
+            at: root, withIntermediateDirectories: true
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = root.appendingPathComponent("shared-media.heic")
+        try header.write(to: original)
+
+        let staged = try FileMannShareFileNaming.stageForQueue(
+            sourceURL: original,
+            suggestedName: "IMG_0098",
+            typeIdentifier: UTType.heic.identifier,
+            selectionIndex: 9,
+            in: root
+        )
+        XCTAssertTrue(staged.lastPathComponent.hasSuffix("__IMG_0098.HEIC"))
+        XCTAssertEqual(
+            FileMannShareFileNaming.readMetadata(
+                for: staged
+            )?.needsFilenameDecision,
+            false
+        )
+        XCTAssertEqual(
+            FileMannShareFileNaming.readMetadata(
+                for: staged
+            )?.inferredExtension,
+            true
+        )
+        XCTAssertEqual(try Data(contentsOf: staged), header)
+    }
+
+    func testExtensionlessQuickTimeNameRecoversMovieExtension() throws {
+        let name = FileMannShareFileNaming.resolveStagedName(
+            suggestedName: "VID_20261104_1405",
+            sourceFilename: "shared-media.mov",
+            typeIdentifier: UTType.quickTimeMovie.identifier,
+            signature: .other
+        )
+        XCTAssertEqual(name?.value, "VID_20261104_1405.MOV")
+        XCTAssertEqual(name?.inferredExtension, true)
+    }
+
+    func testHEICNameCorrectedWhenPhotosReportsJPGDisplayVariant() {
+        let name = FileMannShareFileNaming.resolveStagedName(
+            suggestedName: "IMG_7220.JPG",
+            sourceFilename: "shared-media.jpeg",
+            typeIdentifier: UTType.heic.identifier,
+            signature: .heic
+        )
+        XCTAssertEqual(name?.value, "IMG_7220.HEIC")
+        XCTAssertEqual(name?.inferredExtension, true)
+    }
+
+    func testGenericOrUUIDPhotosHintDoesNotGuessOriginalFilename() {
+        let name = FileMannShareFileNaming.resolveStagedName(
+            suggestedName: "image",
+            sourceFilename: "C0D9BD16-BB34-4327-9F00-0DA8EF20B100.heic",
+            typeIdentifier: UTType.heic.identifier,
+            signature: .heic
+        )
+        XCTAssertNil(name)
+        XCTAssertNil(FileMannShareFileNaming.filenameHintFromShareTitle(
+            "5 Photos"
+        ))
+        XCTAssertNil(FileMannShareFileNaming.filenameHintFromShareTitle(
+            "image.jpeg"
+        ))
+        XCTAssertEqual(
+            FileMannShareFileNaming.filenameHintFromShareTitle(
+                "IMG_0007.HEIC"
+            ),
+            "IMG_0007.HEIC"
+        )
+    }
+
+    func testOldStagedMetadataStillDecodesWithoutInferredFlag() throws {
+        let data = Data(
+            #"{"selectionIndex":7,"needsFilenameDecision":false}"#.utf8
+        )
+        let metadata = try JSONDecoder().decode(
+            FileMannShareFileNaming.StagedMetadata.self,
+            from: data
+        )
+        XCTAssertEqual(metadata.selectionIndex, 7)
+        XCTAssertNil(metadata.inferredExtension)
+    }
+
     func testPhotosOriginalUnicodePunctuationSpacesAndCasePreserved() throws {
         let original = "夜🌸 热门 %20 [甲] #!+ (1) .MP4"
         XCTAssertEqual(
