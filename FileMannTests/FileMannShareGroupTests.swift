@@ -108,6 +108,24 @@ final class FileMannShareGroupTests: XCTestCase {
         XCTAssertEqual(name?.inferredExtension, true)
     }
 
+    func testGenericMovieTypeAcceptsSuppliedCompleteMOVName() {
+        let choice = FileMannShareFileNaming.resolveStagedName(
+            suggestedName: "IMG_2029.MOV",
+            sourceFilename: "shared-media.mov",
+            typeIdentifier: UTType.movie.identifier,
+            signature: .other
+        )
+        XCTAssertEqual(choice?.value, "IMG_2029.MOV")
+        XCTAssertEqual(choice?.inferredExtension, false)
+        let missingSuffix = FileMannShareFileNaming.resolveStagedName(
+            suggestedName: "IMG_2029",
+            sourceFilename: "shared-media.mov",
+            typeIdentifier: UTType.movie.identifier,
+            signature: .other
+        )
+        XCTAssertNil(missingSuffix)
+    }
+
     func testHEICNameCorrectedWhenPhotosReportsJPGDisplayVariant() {
         let name = FileMannShareFileNaming.resolveStagedName(
             suggestedName: "IMG_7220.JPG",
