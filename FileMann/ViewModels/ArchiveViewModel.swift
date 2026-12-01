@@ -20,6 +20,8 @@ final class ArchiveViewModel: ObservableObject {
     @Published var isShowingDuplicateReview = false
     @Published var isRecoveringShareFilenames = false
     @Published var statusMessage: String?
+    @Published var lastShareImportAudit: FileMannShareImportAudit?
+    @Published var lastShareInboxScan = ShareInboxScanReport()
     @Published var connectionTestMessage: String?
     @Published var bytesPerSecond: Double = 0
     @Published var activeWebDAVEndpoint: String?
@@ -188,10 +190,15 @@ final class ArchiveViewModel: ObservableObject {
             options: [.skipsHiddenFiles]
         ) else { return }
 
-        var added = 0
-        for url in urls {
+        var report = ShareInboxScanReport()
+        let mediaFiles = urls.filter {
+            !$0.lastPathComponent.hasSuffix(".filemann-share.json")
+        }
+        report.observedFiles = mediaFiles.count
+        for url in mediaFiles {
             do {
                 guard FileMannShared.isSupportedMediaFile(url) else {
+                    report.unsupported += 1
                     continue
                 }
                 let values = try url.resourceValues(
@@ -202,6 +209,7 @@ final class ArchiveViewModel: ObservableObject {
                 )
                 guard values.isRegularFile == true,
                       let bytes = values.fileSize, bytes > 0 else {
+                    report.emptyOrUnreadable += 1
                     continue
                 }
 
@@ -212,6 +220,7 @@ final class ArchiveViewModel: ObservableObject {
                     $0.isShareStaging == true &&
                     $0.sourceRelativePath == fileKey
                 }) {
+                    report.alreadyInQueue += 1
                     continue
                 }
 
@@ -244,21 +253,28 @@ final class ArchiveViewModel: ObservableObject {
                     : (metadata?.inferredExtension == true
                         ? .inferred : .original)
                 tasks.append(task)
-                added += 1
+                report.imported += 1
             } catch {
-                // Keep unreadable files in staging for later retry.
-                continue
+                // Keep unreadable staged files for a later retry, and
+                // expose the count instead of silently losing those rows.
+                report.failedToImport += 1
             }
         }
 
-        guard added > 0 else { return }
+        lastShareInboxScan = report
+        lastShareImportAudit = FileMannShareImportAudit.load(in: inbox)
+        guard report.imported > 0 else { return }
         invalidateVerification()
         persistTasks()
         let unnamed = tasks.filter { $0.needsShareFilenameDecision }.count
-        statusMessage = "已从相册分享导入 \(added) 项；" +
+        statusMessage = "已从相册分享导入 \(report.imported) 项；" +
             (unnamed > 0
                 ? "\(unnamed) 项尚未确认文件名，请按相册序号和预览选择名称"
-                : "已加入持久化队列")
+                : "已加入持久化队列") +
+            (report.failedToImport + report.emptyOrUnreadable +
+             report.unsupported > 0
+                ? "；另有 \(report.failedToImport + report.emptyOrUnreadable + report.unsupported) 项未导入，详见数量核对"
+                : "")
     }
 
     func addDocuments(_ urls: [URL]) {
@@ -1881,22 +1897,23 @@ final class ArchiveViewModel: ObservableObject {
 
         let active = await WebDAVBackgroundUploadManager.shared.activeTaskIDs()
         applyBackgroundReceipts()
-        let matching = Set(tasks.filter { active.contains($0.id) }.map(\.id))
-        guard !matching.isEmpty else { return }
-
         let userStillWantsTransfer = TaskStore.shouldResumeArchive()
-        for index in tasks.indices where matching.contains(tasks[index].id) {
-            if tasks[index].state != .completed {
-                tasks[index].state = userStillWantsTransfer
-                    ? .uploading : .paused
-                tasks[index].errorMessage = userStillWantsTransfer
-                    ? "iOS 后台上传任务已恢复"
-                    : "已暂停，等待用户手动继续"
-            }
-        }
+        let detached = BackgroundTransferReconciliation.reconcile(
+            tasks: &tasks,
+            activeIDs: active,
+            shouldResume: userStillWantsTransfer
+        )
+        // A lost URLSession task has to be checked against its recorded
+        // NAS endpoint before retry; no stale .uploading row may block
+        // the queue indefinitely.
         isRunning = userStillWantsTransfer &&
             tasks.contains(where: { $0.state == .uploading })
         persistTasks()
+        if detached > 0 {
+            statusMessage =
+                "\(detached) 项旧后台任务已失联，改为待核验/恢复；" +
+                "不会直接覆盖 NAS 上的已有文件"
+        }
     }
 
     private func finishWebDAVBatchIfPossible() async {
