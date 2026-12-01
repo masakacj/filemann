@@ -26,10 +26,27 @@ final class ShareViewController: UIViewController {
         var hasIssues: Bool { unsupported > 0 || failed > 0 }
     }
 
-    private func sharedProviders() -> [NSItemProvider] {
+    private struct IncomingShare {
+        let provider: NSItemProvider
+        let filenameHint: String?
+    }
+
+    private func sharedProviders() -> [IncomingShare] {
         (extensionContext?.inputItems ?? [])
             .compactMap { $0 as? NSExtensionItem }
-            .flatMap { $0.attachments ?? [] }
+            .flatMap { item -> [IncomingShare] in
+                let attachments = item.attachments ?? []
+                // A title for a multi-item share describes the whole
+                // selection, never the filename of an individual item.
+                let hint = attachments.count == 1
+                    ? FileMannShareFileNaming.filenameHintFromShareTitle(
+                        item.attributedTitle?.string
+                    )
+                    : nil
+                return attachments.map {
+                    IncomingShare(provider: $0, filenameHint: hint)
+                }
+            }
     }
 
     override func viewDidLoad() {
@@ -191,8 +208,9 @@ final class ShareViewController: UIViewController {
         let providers = sharedProviders()
         var summary = ShareImportSummary(received: providers.count)
 
-        for (index, provider) in providers.enumerated() {
+        for (index, incoming) in providers.enumerated() {
             try Task.checkCancellation()
+            let provider = incoming.provider
             let processed = index + 1
             info.text =
                 "正在处理 \(processed)/\(providers.count) 项 · " +
@@ -222,7 +240,8 @@ final class ShareViewController: UIViewController {
                 let staged = try await FileMannMediaRepresentation.stageProvider(
                     provider,
                     selectionIndex: processed,
-                    inbox: inbox
+                    inbox: inbox,
+                    originalFilenameHint: incoming.filenameHint
                 )
                 summary.imported += 1
                 if FileMannShareFileNaming.readMetadata(
