@@ -101,6 +101,10 @@ struct PhotoFilenameRecoveryPicker: UIViewControllerRepresentable {
                 (continuation: CheckedContinuation<Fingerprint, Error>) in
 
                 func processFile(_ url: URL) {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer {
+                        if scoped { url.stopAccessingSecurityScopedResource() }
+                    }
                     do {
                         _ = try FileMannMediaRepresentation
                             .verifyOriginalRepresentation(
