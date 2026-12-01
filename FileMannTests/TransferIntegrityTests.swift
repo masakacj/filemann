@@ -3,6 +3,17 @@ import XCTest
 @testable import FileMann
 
 final class TransferIntegrityTests: XCTestCase {
+    func testStaleScanCannotOverwriteNewerDirectorySnapshot() {
+        var gate = LatestLoadToken()
+        let previous150 = gate.begin()
+        let newer156 = gate.begin()
+        XCTAssertFalse(gate.isCurrent(previous150))
+        XCTAssertTrue(gate.isCurrent(newer156))
+        let refreshedAgain = gate.begin()
+        XCTAssertFalse(gate.isCurrent(newer156))
+        XCTAssertTrue(gate.isCurrent(refreshedAgain))
+    }
+
     func test156ItemsNeverBecome150InTheQueueAccounting() {
         var tasks = (0..<156).map { index in
             ArchiveTask(
