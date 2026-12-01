@@ -24,6 +24,7 @@ targets:
         embed: true
       - target: FileMannShare
         embed: true
+      - sdk: libsqlite3.tbd
     preBuildScripts:
       - name: Generate RGB App Icon
         script: |

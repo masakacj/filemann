@@ -17,12 +17,20 @@ struct WebDAVBackgroundReceipt: Codable, Equatable {
     let remoteSize: Int64?
     let message: String?
     let recordedAt: Date
+    // Optional fields preserve previously persisted receipts.
+    var attemptID: UUID? = nil
+    var retryable: Bool? = nil
+    var handoff: Bool? = nil
+
+    func matchesCurrentAttempt(_ task: ArchiveTask) -> Bool {
+        taskID == task.id && attemptID == task.uploadAttemptID
+    }
 
     /// Only a receipt for the same task, exact upload endpoint, target
     /// path and expected byte count can restore a verified archive.
     func matchesVerifiedUpload(_ task: ArchiveTask) -> Bool {
         outcome == .verified &&
-        taskID == task.id &&
+        matchesCurrentAttempt(task) &&
         endpoint == task.remoteEndpointURL &&
         remotePath == task.attemptedRemotePath &&
         remoteSize == task.fileSize &&
@@ -31,24 +39,26 @@ struct WebDAVBackgroundReceipt: Codable, Equatable {
 
     static func verified(
         taskID: UUID, endpoint: String, path: String,
-        size: Int64
+        size: Int64, attemptID: UUID? = nil
     ) -> WebDAVBackgroundReceipt {
         WebDAVBackgroundReceipt(
             taskID: taskID, outcome: .verified,
             endpoint: endpoint, remotePath: path,
             remoteSize: size, message: nil,
-            recordedAt: Date()
+            recordedAt: Date(), attemptID: attemptID
         )
     }
 
     static func failed(
-        taskID: UUID, message: String
+        taskID: UUID, message: String, attemptID: UUID? = nil,
+        retryable: Bool = false, handoff: Bool = false
     ) -> WebDAVBackgroundReceipt {
         WebDAVBackgroundReceipt(
             taskID: taskID, outcome: .failed,
             endpoint: nil, remotePath: nil,
             remoteSize: nil, message: message,
-            recordedAt: Date()
+            recordedAt: Date(), attemptID: attemptID,
+            retryable: retryable, handoff: handoff
         )
     }
 }
@@ -78,10 +88,11 @@ enum WebDAVBackgroundReceiptStore {
     }
 
     private static func path(
-        for id: UUID, under root: URL?
+        for id: UUID, attemptID: UUID? = nil, under root: URL?
     ) throws -> URL {
-        try directory(under: root).appendingPathComponent(
-            id.uuidString.lowercased() + ".json"
+        let suffix = attemptID.map { "-" + $0.uuidString.lowercased() } ?? ""
+        return try directory(under: root).appendingPathComponent(
+            id.uuidString.lowercased() + suffix + ".json"
         )
     }
 
@@ -91,7 +102,7 @@ enum WebDAVBackgroundReceiptStore {
     ) throws {
         let data = try JSONEncoder().encode(receipt)
         try data.write(
-            to: path(for: receipt.taskID, under: root),
+            to: path(for: receipt.taskID, attemptID: receipt.attemptID, under: root),
             options: [.atomic]
         )
     }
@@ -115,6 +126,13 @@ enum WebDAVBackgroundReceiptStore {
                 from: data
             )
         }.sorted { $0.recordedAt < $1.recordedAt }
+    }
+
+    static func remove(_ receipt: WebDAVBackgroundReceipt, under root: URL? = nil) {
+        guard let file = try? path(
+            for: receipt.taskID, attemptID: receipt.attemptID, under: root
+        ) else { return }
+        try? FileManager.default.removeItem(at: file)
     }
 
     static func remove(

@@ -22,6 +22,7 @@ final class ArchiveViewModel: ObservableObject {
     @Published var statusMessage: String?
     @Published var lastShareImportAudit: FileMannShareImportAudit?
     @Published var lastShareInboxScan = ShareInboxScanReport()
+    @Published private(set) var queueStorageError: String?
     @Published var connectionTestMessage: String?
     @Published var bytesPerSecond: Double = 0
     @Published var activeWebDAVEndpoint: String?
@@ -55,10 +56,13 @@ final class ArchiveViewModel: ObservableObject {
     // A byte-identical local peer must wait for NAS verification and the
     // duplicate-review flow; size alone is not proof of identical content.
     private var sourceFingerprintCache: [UUID: Data] = [:]
-    private var webDAVScheduling = false
+    private let orchestrator = TransferOrchestrator()
     private var webDAVSchedulingTask: Task<Void, Never>?
-    private var webDAVRefillRequested = false
-    private var isRecoveringOnForeground = false
+    private var checkedRecoveryAttempts: [UUID: UUID] = [:]
+    private var isClosingQueue = false
+    private var manualRetryPending = false
+    private var nextPreparationAt = Date.distantPast
+    private var preparationFailures = 0
 
     // URLSession can emit a callback every few KB. Throttle visual updates
     // and persist the transfer checkpoint only about once per second.
@@ -73,23 +77,24 @@ final class ArchiveViewModel: ObservableObject {
         scannedDuplicateTaskIDsThisPass.removeAll()
         sourceFingerprintCache.removeAll()
         lastProgressUIUpdate.removeAll()
-        webDAVRefillRequested = false
+        checkedRecoveryAttempts.removeAll()
     }
 
     init() {
-        self.tasks = TaskStore.loadTasks().map { task in
-            var value = task
-            if value.state == .uploading {
-                value.state = .paused
-            }
-            return value
+        let loaded = Result<[ArchiveTask], Error> {
+            try TaskStore.loadTasksChecked()
         }
+        self.tasks = (try? loaded.get()) ?? []
         self.sourceLocations = TaskStore.loadLocations()
         self.duplicateCandidates = TaskStore.loadDuplicates()
         self.lastVerification = TaskStore.loadVerification()
         self.settings = TaskStore.loadSettings()
         self.password = KeychainStore.loadPassword()
         self.webDAVPassword = KeychainStore.loadWebDAVPassword()
+        if case .failure(let error) = loaded {
+            self.queueStorageError = error.localizedDescription
+            self.statusMessage = "任务账本读取失败；已禁止传输和清理，请保留暂存并重启 FileMann。"
+        }
 
         // Older app versions may have already queued synthetic share names.
         // Do not silently upload them before the user chooses a filename.
@@ -131,10 +136,6 @@ final class ArchiveViewModel: ObservableObject {
 
         installWebDAVObservers()
         ArchiveBackgroundTaskScheduler.attach(self)
-
-        Task { [weak self] in
-            await self?.restoreWebDAVBackgroundTasks()
-        }
     }
 
     deinit {
@@ -179,6 +180,7 @@ final class ArchiveViewModel: ObservableObject {
     /// Imports shared-file references into the persistent queue without
     /// copying their bytes into FileMann's private media library.
     func importShareInbox() {
+        guard queueStorageError == nil, !isClosingQueue else { return }
         guard let inbox = try? FileMannShareGroup.incomingDirectory(
             createIfMissing: false
         ) else { return }
@@ -580,15 +582,16 @@ final class ArchiveViewModel: ObservableObject {
     }
 
     func start() {
-        guard !isRunning else { return }
+        guard queueStorageError == nil, !isClosingQueue, !isRunning,
+              !isRecheckingArchives else { return }
+        saveSettings()
         TaskStore.setShouldResumeArchive(true)
+        manualRetryPending = true
+        preparationFailures = 0
+        nextPreparationAt = .distantPast
+        if !orchestrator.isScheduling { resetWebDAVBatchCache() }
         ArchiveBackgroundTaskScheduler.scheduleIfNeeded()
-        // No SMB fallback: all new and restored tasks use the system-backed
-        // WebDAV upload manager for local or remote transfer.
-        settings.transport = .webDAV
-        // A manual start begins a fresh batch. Auto-refills in the same
-        // batch use retryFailed:false and retain the cached preflight.
-        resetWebDAVBatchCache()
+        resumeForegroundWatchdog()
         startWebDAV()
     }
 
@@ -597,6 +600,9 @@ final class ArchiveViewModel: ObservableObject {
             TaskStore.setShouldResumeArchive(false)
             ArchiveBackgroundTaskScheduler.scheduleIfNeeded()
             queueGeneration += 1
+            orchestrator.clearPendingRequest()
+            orchestrator.stopForegroundWatchdog()
+            webDAVSchedulingTask?.cancel()
             resetWebDAVBatchCache()
             WebDAVBackgroundUploadManager.shared.suspendAll()
             isRunning = false
@@ -622,41 +628,52 @@ final class ArchiveViewModel: ObservableObject {
     }
 
     func retry(_ task: ArchiveTask) {
-        guard let index = tasks.firstIndex(where: { $0.id == task.id }),
-              tasks[index].state != .completed else { return }
+        guard queueStorageError == nil, !isClosingQueue,
+              let index = tasks.firstIndex(where: { $0.id == task.id }),
+              [.failed, .missingSource, .paused].contains(tasks[index].state) else { return }
+        // Do not discard the previous endpoint/path. Verify it before retry.
         tasks[index].state = .queued
         tasks[index].transferredBytes = 0
-        tasks[index].remoteVerifiedPath = nil
-        tasks[index].remoteEndpointURL = nil
-        tasks[index].attemptedRemotePath = nil
-        tasks[index].verifiedAt = nil
-        tasks[index].completionKind = nil
+        tasks[index].retryCount = 0
+        tasks[index].nextRetryAt = nil
         tasks[index].errorMessage = nil
+        checkedRecoveryAttempts.removeValue(forKey: task.id)
         invalidateVerification()
-        persistTasks()
+        guard persistTasks() else { return }
+        if TaskStore.shouldResumeArchive() { startWebDAV() }
     }
 
     func removeTask(_ task: ArchiveTask) {
-        if settings.transport == .webDAV {
-            WebDAVBackgroundUploadManager.shared.cancel(taskID: task.id)
+        guard queueStorageError == nil, !isClosingQueue, !isRecheckingArchives else { return }
+        guard !isRunning, !orchestrator.isScheduling else {
+            statusMessage = "请先暂停传输，再移除任务"
+            return
         }
-        // Removing any share task (including a queued one) must discard
-        // its own staged copy and metadata. Otherwise the next app launch
-        // would silently recreate the removed task.
-        if task.isShareStaging == true,
-           let inbox = try? FileMannShareGroup.incomingDirectory(
-               createIfMissing: false
-           ),
-           let url = try? resolveBookmark(task.bookmark),
-           url.deletingLastPathComponent().standardizedFileURL ==
-               inbox.standardizedFileURL {
-            try? FileMannShareFileNaming.discardStagedFile(url)
+        isClosingQueue = true
+        Task { @MainActor in
+            defer { isClosingQueue = false }
+            let manager = WebDAVBackgroundUploadManager.shared
+            manager.cancel(taskID: task.id)
+            for _ in 0..<30 {
+                if !(await manager.activeTaskIDs()).contains(task.id) { break }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+            guard !(await manager.activeTaskIDs()).contains(task.id) else {
+                statusMessage = "系统仍在处理该文件，未移除任务或暂存"
+                return
+            }
+            guard let current = tasks.first(where: { $0.id == task.id }) else { return }
+            do {
+                try discardTaskStaging(current)
+                tasks.removeAll { $0.id == task.id }
+                guard persistTasks() else { return }
+                duplicateCandidates.removeAll { $0.taskID == task.id }
+                persistDuplicates()
+                invalidateVerification()
+            } catch {
+                statusMessage = "暂存清理失败，已保留任务：" + error.localizedDescription
+            }
         }
-        tasks.removeAll { $0.id == task.id }
-        duplicateCandidates.removeAll { $0.taskID == task.id }
-        invalidateVerification()
-        persistTasks()
-        persistDuplicates()
     }
 
     /// Rename only the queued share import. The App Group staging filename
@@ -825,7 +842,8 @@ final class ArchiveViewModel: ObservableObject {
     /// A legacy same-name/same-size match is a location *candidate*, not
     /// proof that the old upload actually wrote this file.
     func recheckCompletedArchives() {
-        guard !isRecheckingArchives, !isRunning else { return }
+        guard !isRecheckingArchives, !isRunning, !orchestrator.isScheduling,
+              !isClosingQueue, queueStorageError == nil else { return }
         isRecheckingArchives = true
         statusMessage = "正在只读核验任务记录对应的实际 NAS 路径…"
         Task {
@@ -964,143 +982,162 @@ final class ArchiveViewModel: ObservableObject {
     /// owned by FileMann's disposable App Group Incoming-Share directory
     /// are purged, so importing will not re-add cleared entries on launch.
     func clearAllTasks() {
+        guard queueStorageError == nil, !isClosingQueue, !isRecheckingArchives else { return }
+        isClosingQueue = true
         TaskStore.setShouldResumeArchive(false)
         ArchiveBackgroundTaskScheduler.scheduleIfNeeded()
         queueGeneration += 1
         resetWebDAVBatchCache()
+        orchestrator.stopForegroundWatchdog()
+        orchestrator.clearPendingRequest()
+        let pending = webDAVSchedulingTask
+        pending?.cancel()
         worker?.cancel()
+        let previousWorker = worker
         worker = nil
-        WebDAVBackgroundUploadManager.shared.cancelAll()
+        let manager = WebDAVBackgroundUploadManager.shared
+        manager.cancelAll()
         isRunning = false
         bytesPerSecond = 0
         UIApplication.shared.isIdleTimerDisabled = false
         endBackgroundTask()
 
-        tasks.removeAll()
-        duplicateCandidates.removeAll()
-        invalidateVerification()
-        persistTasks()
-        persistDuplicates()
-
-        // The directory is exclusively owned by FileMann's Share Extension.
-        // No Photos library URL, source location, or NAS path is touched.
-        var cleanupFailures = 0
-        if let inbox = try? FileMannShareGroup.incomingDirectory(
-            createIfMissing: false
-        ), let urls = try? FileManager.default.contentsOfDirectory(
-            at: inbox,
-            includingPropertiesForKeys: nil
-        ) {
-            for url in urls {
-                do {
-                    try FileManager.default.removeItem(at: url)
-                } catch {
-                    cleanupFailures += 1
-                }
+        Task { @MainActor in
+            defer { isClosingQueue = false }
+            await pending?.value
+            await previousWorker?.value
+            for _ in 0..<30 {
+                if !(await manager.hasAnySubmittedTasks()) { break }
+                try? await Task.sleep(nanoseconds: 200_000_000)
             }
+            guard !(await manager.hasAnySubmittedTasks()), queueStorageError == nil else {
+                statusMessage = "系统仍有未结束的上传，保留队列及暂存，请稍后重试清空"
+                return
+            }
+            var removed = Set<UUID>()
+            var failures = 0
+            for task in tasks {
+                do {
+                    try discardTaskStaging(task)
+                    removed.insert(task.id)
+                } catch { failures += 1 }
+            }
+            tasks.removeAll { removed.contains($0.id) }
+            guard persistTasks() else { return }
+            duplicateCandidates.removeAll { removed.contains($0.taskID) }
+            persistDuplicates()
+            invalidateVerification()
+            for receipt in WebDAVBackgroundReceiptStore.load() where removed.contains(receipt.taskID) {
+                WebDAVBackgroundReceiptStore.remove(receipt)
+            }
+            statusMessage = failures == 0
+                ? "已清空归档任务及其暂存；未删除 NAS 或相册原件"
+                : "已清理 \(removed.count) 项；\(failures) 项暂存清理失败，仍保留任务"
         }
-
-        statusMessage = cleanupFailures == 0
-            ? "已清空全部归档任务并请求取消正在进行的上传；" +
-              "NAS 已有文件和相册原件未删除"
-            : "任务已清空，但有 \(cleanupFailures) 个分享暂存文件无法清理，" +
-              "请稍后重试清理；NAS 和相册原件未删除"
     }
 
     func clearCompleted() {
-        let removedIDs = Set(tasks.filter {
-            ($0.state == .completed && $0.verifiedAt != nil) ||
-                $0.state == .skipped
-        }.map(\.id))
-        tasks.removeAll { removedIDs.contains($0.id) }
-        duplicateCandidates.removeAll { removedIDs.contains($0.taskID) }
-        invalidateVerification()
-        persistTasks()
+        guard queueStorageError == nil, !isClosingQueue, !isRunning,
+              !orchestrator.isScheduling, !isRecheckingArchives else {
+            statusMessage = "请等待当前传输和校验结束再清理任务记录"
+            return
+        }
+        var removed = Set<UUID>()
+        for index in tasks.indices {
+            let task = tasks[index]
+            if task.state == .completed && task.verifiedAt != nil {
+                cleanupShareStaging(at: index)
+                if task.isShareStaging != true || tasks[index].sourceDeleted {
+                    removed.insert(task.id)
+                }
+            } else if task.state == .skipped && task.isShareStaging != true {
+                removed.insert(task.id)
+            }
+        }
+        guard queueStorageError == nil else { return }
+        tasks.removeAll { removed.contains($0.id) }
+        guard persistTasks() else { return }
+        duplicateCandidates.removeAll { removed.contains($0.taskID) }
         persistDuplicates()
+        invalidateVerification()
+        statusMessage = "已清理 \(removed.count) 条记录；保留仍需处理的暂存"
     }
 
     func task(for candidate: DuplicateCandidate) -> ArchiveTask? {
         tasks.first { $0.id == candidate.taskID }
     }
 
-    private func startWebDAV(retryFailed: Bool = true) {
+    private func startWebDAV(retryFailed: Bool = false) {
+        if retryFailed { manualRetryPending = true }
+        guard queueStorageError == nil, !isClosingQueue,
+              TaskStore.shouldResumeArchive(), Date() >= nextPreparationAt else { return }
+        guard settings.isValid, settings.hasWebDAVArchiveDirectory else {
+            isRunning = false
+            statusMessage = "请先配置可写的 QNAP WebDAV 归档目录"
+            if UIApplication.shared.applicationState == .active { isShowingSettings = true }
+            return
+        }
+        guard orchestrator.begin() else { return }
         let generation = queueGeneration
-        guard settings.isValid else {
-            statusMessage = "请先配置 QNAP WebDAV 地址"
-            isShowingSettings = true
-            return
-        }
-
-        guard settings.hasWebDAVArchiveDirectory else {
-            statusMessage =
-                "请先选择 QNAP 共享文件夹作为归档目录；WebDAV 根目录 / 只能用于浏览，不能直接归档"
-            isShowingSettings = true
-            return
-        }
-
-        if unresolvedDuplicateCount > 0 {
-            isShowingDuplicateReview = true
-            statusMessage = "请先处理 \(unresolvedDuplicateCount) 个重复文件"
-            return
-        }
-
-        if webDAVScheduling {
-            webDAVRefillRequested = true
-            return
-        }
-        webDAVScheduling = true
-
-        saveSettings()
-
-        for index in tasks.indices {
-            if (retryFailed && tasks[index].state == .failed) ||
-                (retryFailed && tasks[index].state == .paused) ||
-                (retryFailed && tasks[index].state == .missingSource) {
-                tasks[index].state = .queued
-                tasks[index].errorMessage = nil
-            }
-        }
-        persistTasks()
-
-        let wasAlreadyRunning = isRunning
-        isRunning = true
-        if !wasAlreadyRunning {
+        let manual = manualRetryPending
+        manualRetryPending = false
+        if !isRunning {
             speedSampleDate = Date()
             speedSampleBytes = transferredBytes
             bytesPerSecond = 0
         }
+        isRunning = true
 
-        webDAVSchedulingTask = Task {
+        webDAVSchedulingTask = Task { @MainActor in
             defer {
-                webDAVScheduling = false
                 webDAVSchedulingTask = nil
-                if webDAVRefillRequested {
-                    webDAVRefillRequested = false
-                    if generation == queueGeneration && isRunning &&
-                        tasks.contains(where: { $0.state == .queued }) {
-                        startWebDAV(retryFailed: false)
-                    }
+                let again = orchestrator.finish()
+                if again && !isClosingQueue && queueStorageError == nil &&
+                    TaskStore.shouldResumeArchive() {
+                    startWebDAV()
                 }
             }
-
             do {
+                let existingIDs = await restoreWebDAVBackgroundTasks()
+                guard generation == queueGeneration, !Task.isCancelled,
+                      queueStorageError == nil, TaskStore.shouldResumeArchive() else { return }
+
+                let now = Date()
+                for index in tasks.indices {
+                    let row = tasks[index]
+                    guard !existingIDs.contains(row.id) else { continue }
+                    if row.state == .paused ||
+                       (row.state == .failed && (manual || (row.nextRetryAt.map { $0 <= now } ?? false))) ||
+                       (row.state == .missingSource && manual) {
+                        tasks[index].state = .queued
+                        tasks[index].nextRetryAt = nil
+                        if manual { tasks[index].retryCount = 0 }
+                    }
+                }
+                guard persistTasks() else { return }
+                await recoverInterruptedPublishedFiles(excluding: existingIDs)
+                guard generation == queueGeneration, !Task.isCancelled,
+                      queueStorageError == nil, TaskStore.shouldResumeArchive() else { return }
+                let manager = WebDAVBackgroundUploadManager.shared
+                manager.resumeAll()
+
+                if !tasks.contains(where: { $0.state == .queued && !$0.needsShareFilenameDecision }) {
+                    settleTransferStatus()
+                    await finishWebDAVBatchIfPossible()
+                    return
+                }
+
                 let service: WebDAVArchiveService
                 let uploadMode: WebDAVUploadMode
-                if let cached = webDAVBatchService,
-                   let cachedMode = webDAVBatchMode,
-                   webDAVBatchSettings == settings,
-                   webDAVBatchPassword == webDAVPassword {
+                if let cached = webDAVBatchService, let mode = webDAVBatchMode,
+                   webDAVBatchSettings == settings, webDAVBatchPassword == webDAVPassword {
                     service = cached
-                    uploadMode = cachedMode
+                    uploadMode = mode
                 } else {
-                    resetWebDAVBatchCache()
-                    // Only the first file in a batch needs to prove the
-                    // destination is really writable, via PUT/MOVE/DELETE.
-                    // Every subsequent file reuses the pinned endpoint.
                     let resolved = try await makeReachableWebDAVService()
-                    guard generation == queueGeneration else { return }
+                    guard generation == queueGeneration, !Task.isCancelled else { return }
                     let mode = try await resolved.preferredUploadMode()
-                    guard generation == queueGeneration else { return }
+                    guard generation == queueGeneration, !Task.isCancelled else { return }
                     webDAVBatchService = resolved
                     webDAVBatchMode = mode
                     webDAVBatchSettings = settings
@@ -1108,238 +1145,173 @@ final class ArchiveViewModel: ObservableObject {
                     service = resolved
                     uploadMode = mode
                 }
-                guard generation == queueGeneration else { return }
+                preparationFailures = 0
+                nextPreparationAt = .distantPast
 
-                let manager = WebDAVBackgroundUploadManager.shared
-                let existingTaskIDs = await manager.activeTaskIDs()
-                guard generation == queueGeneration else { return }
-
-                // Restored URLSession tasks are already being written to
-                // the NAS. Do not re-open their source media or perform a
-                // global duplicate scan on their behalf.
-                let foundNewDuplicates = try await scanForDuplicates(
-                    using: service,
-                    excludingTaskIDs: existingTaskIDs
+                let localLAN = WebDAVUploadSchedulingPolicy.usesLocalLAN(
+                    endpoint: service.baseURLString, settings: settings
                 )
-                guard generation == queueGeneration else { return }
-                if foundNewDuplicates || unresolvedDuplicateCount > 0 {
-                    isShowingDuplicateReview = true
-                    isRunning = false
-                    statusMessage = "发现 \(unresolvedDuplicateCount) 个内容完全相同的文件，请先选择保留方式"
+                let foreground = UIApplication.shared.applicationState == .active
+                let limit = TransferExecutionPolicy.slotLimit(isForeground: foreground, localLAN: localLAN)
+                var inFlightIDs = existingIDs
+                var inFlightSizes = tasks.filter { inFlightIDs.contains($0.id) }.map(\.fileSize)
+                if inFlightIDs.count >= limit {
+                    settleTransferStatus()
                     return
                 }
 
+                _ = try await scanForDuplicates(using: service, excludingTaskIDs: existingIDs)
+                guard generation == queueGeneration, !Task.isCancelled else { return }
                 try await applyResolvedDuplicates(using: service)
-                guard generation == queueGeneration else { return }
+                guard generation == queueGeneration, !Task.isCancelled, queueStorageError == nil else { return }
 
-                manager.resumeAll()
+                let duplicateIDs = Set(duplicateCandidates.map(\.taskID))
+                if unresolvedDuplicateCount > 0 && foreground { isShowingDuplicateReview = true }
+                let order = tasks.enumerated().filter {
+                    $0.element.state == .queued &&
+                    !$0.element.needsShareFilenameDecision &&
+                    !duplicateIDs.contains($0.element.id)
+                }.sorted {
+                    let a = WebDAVUploadSchedulingPolicy.priority(for: $0.element.fileSize)
+                    let b = WebDAVUploadSchedulingPolicy.priority(for: $1.element.fileSize)
+                    return a == b ? $0.offset < $1.offset : a < b
+                }.map { $0.element.id }
 
-                // The probed LAN endpoint gets four HTTP slots; WAN gets
-                // two. iOS owns the pre-staged uploads while suspended.
-                // Multiple medium LAN files may overlap within the same
-                // 160 MiB staging budget; >64 MiB stays exclusive.
-                let usesLocalLAN = WebDAVUploadSchedulingPolicy.usesLocalLAN(
-                    endpoint: service.baseURLString, settings: settings
-                )
-                var scheduled = 0
-                var inFlightIDs = existingTaskIDs
-                var inFlightSizes = tasks.filter {
-                    existingTaskIDs.contains($0.id)
-                }.map(\.fileSize)
-                let schedulingOrder = tasks.indices
-                    .filter { tasks[$0].state == .queued }
-                    .sorted { first, second in
-                        let a = WebDAVUploadSchedulingPolicy.priority(
-                            for: tasks[first].fileSize
-                        )
-                        let b = WebDAVUploadSchedulingPolicy.priority(
-                            for: tasks[second].fileSize
-                        )
-                        return a == b ? first < second : a < b
-                    }
-                for index in schedulingOrder {
-                    guard generation == queueGeneration else { return }
-                    guard tasks[index].state == .queued else {
-                        continue
-                    }
-                    // During an opportunistic iOS wake, scan only the
-                    // next manageable segment instead of every remaining
-                    // item. Never submit a task not checked in this pass,
-                    // except a batch-unique size already checked earlier.
-                    guard scannedDuplicateTaskIDsThisPass.contains(
-                        tasks[index].id
-                    ) || checkedDuplicateTaskIDs.contains(
-                        tasks[index].id
-                    ) else {
-                        continue
-                    }
-                    if tasks[index].fileSize <= 0 {
+                for id in order {
+                    guard generation == queueGeneration, !Task.isCancelled,
+                          queueStorageError == nil, TaskStore.shouldResumeArchive() else { return }
+                    guard let index = tasks.firstIndex(where: { $0.id == id }),
+                          tasks[index].state == .queued, !inFlightIDs.contains(id) else { continue }
+                    if inFlightIDs.count >= limit { break }
+                    guard scannedDuplicateTaskIDsThisPass.contains(id) ||
+                          checkedDuplicateTaskIDs.contains(id) else { continue }
+                    let snapshot = tasks[index]
+                    if snapshot.fileSize <= 0 {
                         tasks[index].state = .failed
-                        tasks[index].errorMessage =
-                            "源文件大小为 0，已跳过空文件；不会阻塞其他媒体上传"
+                        tasks[index].errorMessage = "源文件大小为 0"
                         continue
                     }
-                    let hasSameSizeInFlight = inFlightSizes.contains(
-                        tasks[index].fileSize
-                    )
-                    let differentSameSizedSource = usesLocalLAN &&
-                        hasSameSizeInFlight &&
-                        tasks[index].fileSize <=
-                            WebDAVUploadSchedulingPolicy.largeFileThresholdBytes &&
-                        canOverlapSameSizeOnLAN(
-                            candidate: tasks[index], inFlightIDs: inFlightIDs
-                        )
+                    let sameSize = inFlightSizes.contains(snapshot.fileSize)
+                    let different = localLAN && sameSize &&
+                        snapshot.fileSize <= WebDAVUploadSchedulingPolicy.largeFileThresholdBytes &&
+                        canOverlapSameSizeOnLAN(candidate: snapshot, inFlightIDs: inFlightIDs)
                     guard WebDAVUploadSchedulingPolicy.canSchedule(
-                        fileSize: tasks[index].fileSize,
-                        inFlightSizes: inFlightSizes,
-                        isLocalLAN: usesLocalLAN,
-                        verifiedDifferentContentAtSameSize:
-                            differentSameSizedSource
-                    ) else {
-                        if hasSameSizeInFlight {
-                            // Identical or unreadable equal-sized media
-                            // must wait for a new NAS duplicate check.
-                            continue
-                        }
-                        break
-                    }
-
-                    let taskID = tasks[index].id
-                    if existingTaskIDs.contains(taskID) {
-                        tasks[index].state = .uploading
-                        continue
-                    }
+                        fileSize: snapshot.fileSize, inFlightSizes: inFlightSizes,
+                        isLocalLAN: localLAN, verifiedDifferentContentAtSameSize: different
+                    ) else { continue }
 
                     do {
-                        let snapshot = tasks[index]
-                        if snapshot.needsShareFilenameDecision ||
-                            (snapshot.isShareStaging == true &&
-                             snapshot.shareFilenameDecision == nil &&
-                             !FileMannShareFileNaming.isReliableOriginalFilename(
-                                 snapshot.displayName
-                             )) {
-                            tasks[index].errorMessage =
-                                "原文件名未知：请自定义名称或选择使用占位文件名"
-                            continue
-                        }
-                        let sourceURL = try resolveBookmark(snapshot.bookmark)
-
-                        // Keep the exact source filename unless the NAS
-                        // already has an entry at the destination. Preserve
-                        // every Unicode character, space and extension case.
-                        let sourceName = snapshot.remoteRelativePath.map {
-                            ($0 as NSString).lastPathComponent
-                        } ?? snapshot.displayName
-                        let relativeDirectory = snapshot.remoteRelativePath.map {
-                            ($0 as NSString).deletingLastPathComponent
-                        }
+                        let source = try resolveBookmark(snapshot.bookmark)
+                        let sourceName = snapshot.remoteRelativePath.map { ($0 as NSString).lastPathComponent } ?? snapshot.displayName
+                        let relativeDirectory = snapshot.remoteRelativePath.map { ($0 as NSString).deletingLastPathComponent }
                         var candidate = snapshot
-                        var finalPath = service.desiredRemotePath(for: candidate)
+                        var path = service.desiredRemotePath(for: candidate)
                         var suffix = 2
                         while true {
-                            // Concurrent PUTs must not claim the same final
-                            // name before either remote file exists. Reserve
-                            // the paths already owned by current tasks.
-                            let reservedInBatch = tasks.contains { peer in
-                                peer.id != snapshot.id &&
-                                [.uploading, .paused].contains(peer.state) &&
+                            let reserved = tasks.contains { peer in
+                                peer.id != id && inFlightIDs.contains(peer.id) &&
                                 peer.remoteEndpointURL == service.baseURLString &&
-                                peer.attemptedRemotePath == finalPath &&
-                                peer.verifiedAt == nil
+                                peer.attemptedRemotePath == path
                             }
-                            var existsOnNAS = false
-                            if !reservedInBatch {
-                                existsOnNAS = await service.remoteFileSize(
-                                    atPath: finalPath
-                                ) != nil
-                            }
-                            if !reservedInBatch && !existsOnNAS {
-                                break
-                            }
-                            guard suffix <= 10000 else {
-                                throw WebDAVArchiveError.remoteConflict(sourceName)
-                            }
-                            let nextName = FileMannShareFileNaming
-                                .addingDuplicateSuffix(to: sourceName, number: suffix)
-                            candidate.remoteFileName = nextName
+                            var exists = reserved
+                            if !reserved { exists = await service.remoteFileSize(atPath: path) != nil }
+                            guard generation == queueGeneration, !Task.isCancelled else { return }
+                            if !exists { break }
+                            guard suffix <= 10000 else { throw WebDAVArchiveError.remoteConflict(sourceName) }
+                            let name = FileMannShareFileNaming.addingDuplicateSuffix(to: sourceName, number: suffix)
+                            candidate.remoteFileName = name
                             if let relativeDirectory {
-                                candidate.remoteRelativePath =
-                                    relativeDirectory.isEmpty ||
-                                    relativeDirectory == "."
-                                    ? nextName
-                                    : (relativeDirectory as NSString)
-                                        .appendingPathComponent(nextName)
+                                candidate.remoteRelativePath = relativeDirectory.isEmpty || relativeDirectory == "."
+                                    ? name : (relativeDirectory as NSString).appendingPathComponent(name)
                             }
-                            finalPath = service.desiredRemotePath(for: candidate)
+                            path = service.desiredRemotePath(for: candidate)
                             suffix += 1
                         }
-
-                        tasks[index].remoteFileName = candidate.remoteFileName
-                        tasks[index].remoteRelativePath = candidate.remoteRelativePath
-                        try await service.prepareParentDirectory(for: finalPath)
-                        guard generation == queueGeneration else { return }
-
-                        let partialPath = uploadMode == .atomicMove
-                            ? finalPath + ".filemann-" + taskID.uuidString.lowercased() + ".partial"
-                            : finalPath
-                        let request = try service.makeUploadRequest(
-                            path: partialPath,
-                            failIfExists: uploadMode == .directPut
+                        try await service.prepareParentDirectory(for: path)
+                        guard generation == queueGeneration, !Task.isCancelled,
+                              TaskStore.shouldResumeArchive(),
+                              let current = tasks.firstIndex(where: { $0.id == id }),
+                              tasks[current].state == .queued,
+                              tasks[current].bookmark == snapshot.bookmark,
+                              tasks[current].displayName == snapshot.displayName else { continue }
+                        let partial = uploadMode == .atomicMove
+                            ? path + ".filemann-" + id.uuidString.lowercased() + ".partial" : path
+                        var request = try service.makeUploadRequest(path: partial, failIfExists: uploadMode == .directPut)
+                        request.allowsCellularAccess = !settings.webDAVWiFiOnly
+                        let lane = TransferExecutionPolicy.lane(
+                            isForeground: UIApplication.shared.applicationState == .active,
+                            fileSize: snapshot.fileSize
                         )
-
-                        tasks[index].remoteEndpointURL = service.baseURLString
-                        tasks[index].attemptedRemotePath = finalPath
-                        tasks[index].verifiedAt = nil
-                        tasks[index].completionKind = nil
-
+                        let attempt = UUID()
+                        tasks[current].remoteFileName = candidate.remoteFileName
+                        tasks[current].remoteRelativePath = candidate.remoteRelativePath
+                        tasks[current].remoteEndpointURL = service.baseURLString
+                        tasks[current].attemptedRemotePath = path
+                        tasks[current].uploadAttemptID = attempt
+                        tasks[current].uploadLane = lane
+                        tasks[current].lastAppliedReceiptAt = nil
+                        tasks[current].nextRetryAt = nil
+                        tasks[current].verifiedAt = nil
+                        tasks[current].completionKind = nil
+                        tasks[current].transferredBytes = 0
+                        tasks[current].state = .uploading
+                        tasks[current].errorMessage = lane == .foreground ? "前台并发上传" : "已提交系统后台"
+                        // Write-ahead checkpoint before URLSession.resume().
+                        guard persistTasks() else { return }
                         try manager.schedule(
-                            taskID: taskID,
-                            sourceURL: sourceURL,
-                            request: request,
-                            partialPath: partialPath,
-                            finalPath: finalPath,
-                            expectedBytes: snapshot.fileSize,
-                            baseURLString: service.baseURLString,
-                            uploadMode: uploadMode,
-                            usesLocalLAN: usesLocalLAN
+                            taskID: id, sourceURL: source, request: request,
+                            partialPath: partial, finalPath: path,
+                            expectedBytes: snapshot.fileSize, baseURLString: service.baseURLString,
+                            uploadMode: uploadMode, usesLocalLAN: localLAN, attemptID: attempt, lane: lane
                         )
-
-                        tasks[index].state = .uploading
-                        tasks[index].errorMessage = candidate.remoteFileName ==
-                            snapshot.displayName
-                            ? "iOS 后台上传中 · 保留原文件名"
-                            : "iOS 后台上传中 · 重名后缀：" +
-                                candidate.remoteFileName
-                        scheduled += 1
-                        inFlightIDs.insert(taskID)
+                        inFlightIDs.insert(id)
                         inFlightSizes.append(snapshot.fileSize)
                     } catch {
-                        tasks[index].state = isSourceAccessError(error)
-                            ? .missingSource
-                            : .failed
-                        tasks[index].errorMessage = error.localizedDescription
+                        guard generation == queueGeneration,
+                              let current = tasks.firstIndex(where: { $0.id == id }) else { return }
+                        if isSourceAccessError(error) {
+                            tasks[current].state = .missingSource
+                            tasks[current].errorMessage = error.localizedDescription
+                        } else {
+                            registerTransferFailure(at: current, message: error.localizedDescription,
+                                retryable: TransferExecutionPolicy.isRetryableNetwork(error))
+                        }
+                        guard persistTasks() else { return }
                     }
                 }
-
-                persistTasks()
-
-                if scheduled > 0 || tasks.contains(where: { $0.state == .uploading }) {
-                    statusMessage = "已交给 iOS 后台上传；可以锁屏或切换到其他 App"
-                } else if unresolvedShareNamesCount > 0 {
-                    isRunning = false
-                    statusMessage = "有 \(unresolvedShareNamesCount) 项待确认文件名，" +
-                        "请在列表里选择“自定义文件名”或“使用占位名”"
-                } else {
-                    isRunning = false
-                    await finishWebDAVBatchIfPossible()
-                }
+                guard persistTasks() else { return }
+                settleTransferStatus()
+                await finishWebDAVBatchIfPossible()
             } catch is CancellationError {
-                isRunning = false
-                statusMessage = "已暂停"
+                if generation == queueGeneration { isRunning = false }
             } catch {
-                isRunning = false
-                statusMessage = "WebDAV 处理失败：\(error.localizedDescription)"
+                if generation == queueGeneration {
+                    resetWebDAVBatchCache()
+                    preparationFailures += 1
+                    nextPreparationAt = Date().addingTimeInterval(
+                        min(60, pow(2, Double(min(preparationFailures, 4))) * 5)
+                    )
+                    isRunning = false
+                    statusMessage = "连接或准备失败，保留队列：" + error.localizedDescription
+                }
             }
+        }
+    }
+
+    private func settleTransferStatus() {
+        let active = tasks.filter { $0.state == .uploading }
+        let queued = tasks.filter { $0.state == .queued && !$0.needsShareFilenameDecision }
+        let retrying = tasks.filter { $0.state == .failed && $0.nextRetryAt != nil }
+        isRunning = !active.isEmpty
+        if !active.isEmpty {
+            let foreground = active.filter { $0.uploadLane == .foreground }.count
+            statusMessage = "前台 \(foreground) 项 · 系统后台 \(active.count - foreground) 项 · 排队 \(queued.count) 项"
+        } else if !retrying.isEmpty {
+            statusMessage = "\(retrying.count) 项网络中断，等待自动退避重试"
+        } else if unresolvedDuplicateCount > 0 || unresolvedShareNamesCount > 0 {
+            statusMessage = "待处理：重复 \(unresolvedDuplicateCount) 项，待命名 \(unresolvedShareNamesCount) 项"
+        } else if !queued.isEmpty {
+            statusMessage = "队列已保留，等待下一轮调度"
         }
     }
 
@@ -1400,7 +1372,7 @@ final class ArchiveViewModel: ObservableObject {
         // A short system wake should examine only the next 64 candidates;
         // the rest stay queued until the next refill, never unchecked PUT.
         let limit = UIApplication.shared.applicationState == .active
-            ? Int.max
+            ? 16
             : WebDAVUploadSchedulingPolicy.maximumPreparedSmallUploads
         let candidateIndices = tasks.indices.filter { index in
             let task = tasks[index]
@@ -1472,457 +1444,348 @@ final class ArchiveViewModel: ObservableObject {
     }
 
     private func applyResolvedDuplicates(using service: WebDAVArchiveService) async throws {
+        let generation = queueGeneration
         for candidate in duplicateCandidates where candidate.decision != .unresolved {
-            guard let index = tasks.firstIndex(where: { $0.id == candidate.taskID }),
-                  tasks[index].state != .completed,
-                  tasks[index].state != .skipped else {
-                continue
+            try Task.checkCancellation()
+            guard generation == queueGeneration, queueStorageError == nil,
+                  let index = tasks.firstIndex(where: { $0.id == candidate.taskID }),
+                  tasks[index].state == .queued else { continue }
+            let snapshot = tasks[index]
+            do {
+                let source = try resolveBookmark(snapshot.bookmark)
+                _ = try await service.verifyPublishedFile(at: candidate.remotePath, expectedBytes: candidate.fileSize)
+                guard try await service.exactCompare(sourceURL: source, remotePath: candidate.remotePath,
+                                                    sourceAlreadyScoped: false) else {
+                    throw WebDAVArchiveError.remoteConflict(candidate.remoteName)
+                }
+                guard generation == queueGeneration, !Task.isCancelled,
+                      TaskStore.shouldResumeArchive(),
+                      let current = tasks.firstIndex(where: { $0.id == candidate.taskID }),
+                      tasks[current].state == .queued,
+                      duplicateCandidates.contains(candidate) else { continue }
+
+                if candidate.decision == .keepPhone {
+                    guard persistTasks() else { return }
+                    try await service.deleteRemoteFile(at: candidate.remotePath)
+                    guard generation == queueGeneration,
+                          let row = tasks.firstIndex(where: { $0.id == candidate.taskID }) else { return }
+                    tasks[row].state = .skipped
+                    tasks[row].transferredBytes = 0
+                    tasks[row].shouldDeleteSource = false
+                    tasks[row].errorMessage = "重复文件：仅保留手机原件"
+                } else {
+                    tasks[current].state = .completed
+                    tasks[current].transferredBytes = snapshot.fileSize
+                    tasks[current].remoteVerifiedPath = candidate.remotePath
+                    tasks[current].attemptedRemotePath = candidate.remotePath
+                    tasks[current].remoteEndpointURL = service.baseURLString
+                    tasks[current].verifiedAt = Date()
+                    tasks[current].completionKind = .alreadyOnNAS
+                    tasks[current].shouldDeleteSource = candidate.decision == .keepNAS
+                    tasks[current].nextRetryAt = nil
+                    tasks[current].errorMessage = "已核实 NAS 重复副本"
+                }
+                guard persistTasks() else { return }
+                if let row = tasks.firstIndex(where: { $0.id == candidate.taskID }),
+                   tasks[row].state == .completed {
+                    cleanupShareStaging(at: row)
+                    guard persistTasks() else { return }
+                }
+            } catch {
+                guard generation == queueGeneration,
+                      let current = tasks.firstIndex(where: { $0.id == candidate.taskID }) else { continue }
+                if let choice = duplicateCandidates.firstIndex(where: { $0.id == candidate.id }) {
+                    duplicateCandidates[choice].decision = .unresolved
+                    persistDuplicates()
+                }
+                tasks[current].errorMessage = "重复副本已变化或无法核验，需重新确认：" + error.localizedDescription
+                guard persistTasks() else { return }
             }
-
-            switch candidate.decision {
-            case .unresolved:
-                break
-
-            case .keepNAS:
-                _ = try await service.verifyPublishedFile(
-                    at: candidate.remotePath,
-                    expectedBytes: candidate.fileSize
-                )
-                tasks[index].state = .completed
-                tasks[index].transferredBytes = tasks[index].fileSize
-                tasks[index].remoteVerifiedPath = candidate.remotePath
-                tasks[index].attemptedRemotePath =
-                    service.desiredRemotePath(for: tasks[index])
-                tasks[index].remoteEndpointURL = service.baseURLString
-                tasks[index].verifiedAt = Date()
-                tasks[index].completionKind = .alreadyOnNAS
-                tasks[index].shouldDeleteSource = true
-                tasks[index].errorMessage =
-                    "重复文件：使用 NAS 已有副本，整批校验后删除手机副本"
-
-            case .keepPhone:
-                try await service.deleteRemoteFile(at: candidate.remotePath)
-                tasks[index].state = .skipped
-                tasks[index].transferredBytes = 0
-                tasks[index].shouldDeleteSource = false
-                tasks[index].errorMessage =
-                    "重复文件：已删除 NAS 副本，仅保留手机文件"
-
-            case .keepBoth:
-                _ = try await service.verifyPublishedFile(
-                    at: candidate.remotePath,
-                    expectedBytes: candidate.fileSize
-                )
-                tasks[index].state = .completed
-                tasks[index].transferredBytes = tasks[index].fileSize
-                tasks[index].remoteVerifiedPath = candidate.remotePath
-                tasks[index].attemptedRemotePath =
-                    service.desiredRemotePath(for: tasks[index])
-                tasks[index].remoteEndpointURL = service.baseURLString
-                tasks[index].verifiedAt = Date()
-                tasks[index].completionKind = .alreadyOnNAS
-                tasks[index].shouldDeleteSource = false
-                tasks[index].errorMessage =
-                    "重复文件：两边都保留，不重复上传"
-            }
-
-            persistTasks()
         }
     }
 
     private func installWebDAVObservers() {
         let center = NotificationCenter.default
-
-        notificationObservers.append(
-            center.addObserver(
-                forName: .fileMannWebDAVProgress,
-                object: nil,
-                queue: .main
-            ) { [weak self] note in
-                guard let taskID = note.userInfo?["taskID"] as? UUID,
-                      let sent = note.userInfo?["sent"] as? Int64 else {
-                    return
-                }
-
-                Task { @MainActor in
-                    guard let self,
-                          let index = self.tasks.firstIndex(where: {
-                              $0.id == taskID
-                          }),
-                          ![ArchiveTaskState.completed, .skipped, .failed]
-                            .contains(self.tasks[index].state) else {
-                        return
-                    }
-                    // An in-flight URLSession callback may arrive just
-                    // after the user presses Pause. Never let that event
-                    // silently reactivate the task or refill the queue.
-                    if self.tasks[index].state == .paused &&
-                        !self.isRunning {
-                        return
-                    }
-                    self.isRunning = true
-                    if self.tasks[index].state != .uploading {
-                        self.tasks[index].state = .uploading
-                        self.persistTasks()
-                    }
-                    self.updateProgress(id: taskID, bytes: sent)
-                    // The progress checkpoint is written by updateProgress
-                    // at 1 Hz, not for every URLSession body-data callback.
-                }
+        notificationObservers.append(center.addObserver(
+            forName: .fileMannWebDAVProgress, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let id = note.userInfo?["taskID"] as? UUID,
+                  let sent = note.userInfo?["sent"] as? Int64 else { return }
+            let attempt = note.userInfo?["attemptID"] as? UUID
+            Task { @MainActor in
+                guard let self,
+                      let index = self.tasks.firstIndex(where: { $0.id == id }),
+                      self.tasks[index].state == .uploading,
+                      self.tasks[index].uploadAttemptID == attempt,
+                      TaskStore.shouldResumeArchive() else { return }
+                self.updateProgress(id: id, bytes: sent)
             }
-        )
-
-        notificationObservers.append(
-            center.addObserver(
-                forName: .fileMannWebDAVCompleted,
-                object: nil,
-                queue: .main
-            ) { [weak self] note in
-                guard let taskID = note.userInfo?["taskID"] as? UUID,
-                      let remotePath = note.userInfo?["remotePath"] as? String,
-                      let remoteSize = note.userInfo?["remoteSize"] as? Int64,
-                      let endpoint = note.userInfo?["remoteEndpointURL"] as? String else {
-                    return
-                }
-
+        })
+        for event in [Notification.Name.fileMannWebDAVCompleted, .fileMannWebDAVFailed] {
+            notificationObservers.append(center.addObserver(
+                forName: event, object: nil, queue: .main
+            ) { [weak self] _ in
                 Task { @MainActor in
-                    guard let self,
-                          let index = self.tasks.firstIndex(where: { $0.id == taskID }) else {
-                        return
-                    }
-
-                    self.tasks[index].transferredBytes = remoteSize
-                    self.tasks[index].remoteVerifiedPath = remotePath
-                    self.tasks[index].remoteEndpointURL = endpoint
-                    self.tasks[index].attemptedRemotePath = remotePath
-                    self.tasks[index].verifiedAt = Date()
-                    self.tasks[index].completionKind = .uploaded
-                    self.tasks[index].state = .completed
-                    self.tasks[index].errorMessage =
-                        "已在实际上传端点的目录列表中确认文件"
-                    self.cleanupShareStaging(at: index)
-                    self.persistTasks()
-                    // Receipt can be discarded only after the normal task
-                    // store has the verified endpoint/path and file size.
-                    WebDAVBackgroundReceiptStore.remove(taskID: taskID)
-                    // Inventory is only a duplicate-check cache; any
-                    // newly queued file must see the updated NAS listing.
-                    if self.webDAVBatchService?.baseURLString == endpoint {
-                        self.webDAVBatchService?.invalidateRemoteInventory()
-                    }
-                    self.lastProgressUIUpdate.removeValue(forKey: taskID)
-                    let hasUploadableQueue = self.tasks.contains {
-                        $0.state == .queued &&
-                        !$0.needsShareFilenameDecision
-                    }
-                    if self.isRunning && hasUploadableQueue {
-                        // Refill one free small-file upload slot even if
-                        // the other concurrent HEIC is still transferring.
-                        self.startWebDAV(retryFailed: false)
-                    } else if !hasUploadableQueue &&
-                              !self.tasks.contains(where: {
-                                  $0.state == .uploading
-                              }) &&
-                              self.unresolvedShareNamesCount > 0 {
-                        // Do not display "传输中" forever when only
-                        // unnamed, deliberately unscheduled Photos remain.
-                        self.isRunning = false
-                        self.statusMessage =
-                            "其他文件已完成；还有 \(self.unresolvedShareNamesCount) 项" +
-                            "待确认文件名"
-                    }
-                    await self.finishWebDAVBatchIfPossible()
+                    guard let self, self.queueStorageError == nil,
+                          !self.isClosingQueue else { return }
+                    self.applyBackgroundReceipts()
+                    if TaskStore.shouldResumeArchive() { self.startWebDAV() }
+                    else { self.isRunning = false }
                 }
-            }
-        )
-
-        notificationObservers.append(
-            center.addObserver(
-                forName: .fileMannWebDAVFailed,
-                object: nil,
-                queue: .main
-            ) { [weak self] note in
-                guard let taskID = note.userInfo?["taskID"] as? UUID,
-                      let message = note.userInfo?["message"] as? String else {
-                    return
-                }
-
-                Task { @MainActor in
-                    guard let self,
-                          let index = self.tasks.firstIndex(where: { $0.id == taskID }) else {
-                        return
-                    }
-
-                    self.tasks[index].state = .failed
-                    self.tasks[index].errorMessage = "后台上传失败：\(message)"
-                    self.lastProgressUIUpdate.removeValue(forKey: taskID)
-                    self.persistTasks()
-                    WebDAVBackgroundReceiptStore.remove(taskID: taskID)
-
-                    let stillUploading = self.tasks.contains {
-                        $0.state == .uploading
-                    }
-                    let stillQueued = self.tasks.contains {
-                        $0.state == .queued &&
-                        !$0.needsShareFilenameDecision
-                    }
-                    if TaskStore.shouldResumeArchive() && stillQueued {
-                        // A failed PUT must not strand *other* queued media.
-                        // The failed file itself remains .failed until
-                        // the user explicitly retries it.
-                        self.startWebDAV(retryFailed: false)
-                    } else if !stillUploading {
-                        self.isRunning = false
-                    }
-                    self.statusMessage = stillQueued
-                        ? "部分后台上传失败；其他文件继续排队，失败项需要手动重试"
-                        : "有后台上传失败，点“继续归档”重试"
-                }
-            }
-        )
+            })
+        }
     }
 
-    /// Reconcile durable verified results before inspecting URLSession
-    /// tasks. Background callbacks can arrive before SwiftUI observers are
-    /// installed, or the process may be suspended between a NAS MOVE and
-    /// updating the task store.
+    private func registerTransferFailure(at index: Int, message: String,
+                                         retryable: Bool, handoff: Bool = false) {
+        tasks[index].state = .failed
+        tasks[index].errorMessage = message
+        tasks[index].nextRetryAt = nil
+        tasks[index].transferredBytes = 0
+        if handoff {
+            tasks[index].state = TaskStore.shouldResumeArchive() ? .queued : .paused
+            return
+        }
+        let count = (tasks[index].retryCount ?? 0) + 1
+        tasks[index].retryCount = count
+        if retryable, let delay = TransferExecutionPolicy.retryDelay(afterFailures: count) {
+            tasks[index].nextRetryAt = Date().addingTimeInterval(delay)
+            tasks[index].errorMessage = "网络重试 \(count)/\(TransferExecutionPolicy.maximumRetries)：\(message)"
+        }
+    }
+
+    /// Commit the exact-attempt receipt before releasing app-owned staging.
+    /// Replaying a callback after a crash must neither double-count a retry
+    /// nor allow a stale attempt to mark a newer PUT complete.
     private func applyBackgroundReceipts() {
+        guard queueStorageError == nil, !isClosingQueue else { return }
         for receipt in WebDAVBackgroundReceiptStore.load() {
-            guard let index = tasks.firstIndex(where: {
-                $0.id == receipt.taskID
-            }) else {
-                WebDAVBackgroundReceiptStore.remove(
-                    taskID: receipt.taskID
-                )
+            guard let index = tasks.firstIndex(where: { $0.id == receipt.taskID }),
+                  receipt.matchesCurrentAttempt(tasks[index]) else {
+                WebDAVBackgroundReceiptStore.remove(receipt)
                 continue
             }
-
+            if let applied = tasks[index].lastAppliedReceiptAt, applied >= receipt.recordedAt {
+                if tasks[index].state == .completed {
+                    cleanupShareStaging(at: index)
+                    guard persistTasks() else { return }
+                }
+                WebDAVBackgroundReceiptStore.remove(receipt)
+                continue
+            }
             switch receipt.outcome {
             case .verified:
                 guard receipt.matchesVerifiedUpload(tasks[index]),
-                      let endpoint = receipt.endpoint,
-                      let remotePath = receipt.remotePath,
-                      let bytes = receipt.remoteSize else {
-                    // Do not reuse a stale receipt after a rename, changed
-                    // endpoint or newly queued transfer under the same ID.
-                    WebDAVBackgroundReceiptStore.remove(
-                        taskID: receipt.taskID
-                    )
+                      let endpoint = receipt.endpoint, let path = receipt.remotePath,
+                      let size = receipt.remoteSize else {
+                    WebDAVBackgroundReceiptStore.remove(receipt)
                     continue
                 }
-                tasks[index].transferredBytes = bytes
-                tasks[index].remoteVerifiedPath = remotePath
+                tasks[index].transferredBytes = size
+                tasks[index].remoteVerifiedPath = path
                 tasks[index].remoteEndpointURL = endpoint
                 tasks[index].verifiedAt = receipt.recordedAt
                 tasks[index].completionKind = .uploaded
                 tasks[index].state = .completed
-                tasks[index].errorMessage =
-                    "后台归档完成：已恢复 NAS 严格落盘校验结果"
-                cleanupShareStaging(at: index)
-
+                tasks[index].nextRetryAt = nil
+                tasks[index].errorMessage = "NAS 实际目录已确认文件"
+                if webDAVBatchService?.baseURLString == endpoint {
+                    webDAVBatchService?.recordPublishedFile(path: path, size: size)
+                }
             case .failed:
                 if tasks[index].state != .completed {
-                    tasks[index].state = .failed
-                    tasks[index].errorMessage =
-                        "后台传输中断：" +
-                        (receipt.message ?? "请检查网络后重试")
+                    registerTransferFailure(at: index, message: receipt.message ?? "上传未完成",
+                        retryable: receipt.retryable == true, handoff: receipt.handoff == true)
                 }
             }
-
-            // Never drop the journal before the task store was updated.
-            persistTasks()
-            WebDAVBackgroundReceiptStore.remove(
-                taskID: receipt.taskID
-            )
+            tasks[index].lastAppliedReceiptAt = receipt.recordedAt
+            lastProgressUIUpdate.removeValue(forKey: receipt.taskID)
+            guard persistTasks() else { return }
+            if tasks[index].state == .completed {
+                cleanupShareStaging(at: index)
+                guard persistTasks() else { return }
+            }
+            WebDAVBackgroundReceiptStore.remove(receipt)
         }
     }
 
-    /// A background upload may have written a complete .partial object (or
-    /// the final direct-PUT target) when iOS stopped the app before the
-    /// async MOVE/PROPFIND receipt could be persisted. Re-verify only the
-    /// *recorded original endpoint* and own unique partial path before any
-    /// new upload; never infer success from an unrelated NAS share.
-    private func recoverInterruptedPublishedFiles() async {
-        let active = await WebDAVBackgroundUploadManager.shared.activeTaskIDs()
+    /// An ambiguous PUT is checked against the actual previous endpoint
+    /// and source bytes. A matching path and size alone cannot prove success.
+    private func recoverInterruptedPublishedFiles(excluding activeIDs: Set<UUID>) async {
+        let generation = queueGeneration
         let snapshots = tasks.filter {
-            ($0.state == .paused || $0.state == .queued ||
-             $0.state == .failed) &&
-            !active.contains($0.id) &&
-            !$0.needsShareFilenameDecision &&
-            $0.verifiedAt == nil &&
-            $0.remoteEndpointURL != nil &&
-            $0.attemptedRemotePath != nil
+            $0.state == .queued && !activeIDs.contains($0.id) &&
+            !$0.needsShareFilenameDecision && $0.verifiedAt == nil &&
+            $0.remoteEndpointURL != nil && $0.attemptedRemotePath != nil &&
+            checkedRecoveryAttempts[$0.id] != ($0.uploadAttemptID ?? $0.id)
         }
-        guard !snapshots.isEmpty else { return }
-
-        var recovered = 0
+        var services: [String: WebDAVArchiveService] = [:]
         for snapshot in snapshots {
-            guard let endpoint = snapshot.remoteEndpointURL,
-                  let finalPath = snapshot.attemptedRemotePath,
-                  let index = tasks.firstIndex(where: {
-                      $0.id == snapshot.id
-                  }) else { continue }
-
+            guard generation == queueGeneration, !Task.isCancelled,
+                  TaskStore.shouldResumeArchive(),
+                  let endpoint = snapshot.remoteEndpointURL,
+                  let path = snapshot.attemptedRemotePath else { return }
             do {
-                let service = try WebDAVArchiveService(
-                    settings: settings,
-                    password: webDAVPassword,
-                    baseURLString: endpoint
-                )
-                let result: ArchiveResult
-                if let direct = try? await service.verifyPublishedFile(
-                    at: finalPath,
-                    expectedBytes: snapshot.fileSize
-                ) {
-                    result = direct
-                } else {
-                    let partialPath = finalPath + ".filemann-" +
-                        snapshot.id.uuidString.lowercased() + ".partial"
-                    // An incomplete partial MUST NOT be treated as done.
-                    guard (try? await service.verifyPublishedFile(
-                        at: partialPath,
-                        expectedBytes: snapshot.fileSize
-                    )) != nil else { continue }
-                    result = try await service.finalizeBackgroundUpload(
-                        partialPath: partialPath,
-                        finalPath: finalPath,
-                        expectedBytes: snapshot.fileSize,
-                        uploadMode: .atomicMove
-                    )
+                let service: WebDAVArchiveService
+                if let cached = services[endpoint] { service = cached }
+                else {
+                    service = try WebDAVArchiveService(settings: settings, password: webDAVPassword,
+                                                       baseURLString: endpoint)
+                    services[endpoint] = service
                 }
-
-                guard index < tasks.count,
-                      tasks[index].id == snapshot.id,
-                      tasks[index].remoteEndpointURL == endpoint,
-                      tasks[index].attemptedRemotePath == finalPath else {
-                    continue
+                let source = try resolveBookmark(snapshot.bookmark)
+                var result = try await recoverExactFile(service: service, path: path, task: snapshot, source: source)
+                if result == nil {
+                    let partial = path + ".filemann-" + snapshot.id.uuidString.lowercased() + ".partial"
+                    let verifiedPartial = try await recoverExactFile(service: service, path: partial,
+                                                                    task: snapshot, source: source)
+                    if verifiedPartial != nil,
+                       await service.remoteFileSize(atPath: path) == nil,
+                       generation == queueGeneration, !Task.isCancelled,
+                       TaskStore.shouldResumeArchive() {
+                        result = try await service.finalizeBackgroundUpload(
+                            partialPath: partial, finalPath: path,
+                            expectedBytes: snapshot.fileSize, uploadMode: .atomicMove
+                        )
+                    }
                 }
+                guard generation == queueGeneration, !Task.isCancelled,
+                      let index = tasks.firstIndex(where: { $0.id == snapshot.id }),
+                      tasks[index].state == .queued,
+                      tasks[index].uploadAttemptID == snapshot.uploadAttemptID,
+                      tasks[index].attemptedRemotePath == path,
+                      tasks[index].remoteEndpointURL == endpoint else { continue }
+                checkedRecoveryAttempts[snapshot.id] = snapshot.uploadAttemptID ?? snapshot.id
+                guard let result else { continue }
                 tasks[index].state = .completed
                 tasks[index].transferredBytes = result.remoteSize
                 tasks[index].remoteVerifiedPath = result.remotePath
                 tasks[index].verifiedAt = Date()
                 tasks[index].completionKind = .uploaded
-                tasks[index].errorMessage =
-                    "从之前的后台传输恢复，已重新核实实际 NAS 路径"
+                tasks[index].nextRetryAt = nil
+                tasks[index].errorMessage = "恢复成功：原 NAS 端点及内容已核验"
+                guard persistTasks() else { return }
                 cleanupShareStaging(at: index)
-                persistTasks()
-                recovered += 1
+                guard persistTasks() else { return }
+                if webDAVBatchService?.baseURLString == endpoint {
+                    webDAVBatchService?.recordPublishedFile(path: result.remotePath, size: result.remoteSize)
+                }
+                invalidateVerification()
+            } catch is CancellationError {
+                return
             } catch {
-                // Keep the original task retryable. Do not count an
-                // unverified partial or a different endpoint as success.
-                continue
+                // Preserve the exact previous endpoint until the old write
+                // has been resolved. Do not blindly PUT to another share.
+                guard generation == queueGeneration,
+                      let index = tasks.firstIndex(where: { $0.id == snapshot.id }),
+                      tasks[index].state == .queued,
+                      tasks[index].uploadAttemptID == snapshot.uploadAttemptID else { continue }
+                if isSourceAccessError(error) {
+                    tasks[index].state = .missingSource
+                    tasks[index].errorMessage = error.localizedDescription
+                } else {
+                    registerTransferFailure(at: index, message: "原上传端点待核验：" + error.localizedDescription,
+                                            retryable: true)
+                }
+                guard persistTasks() else { return }
             }
-        }
-
-        if recovered > 0 {
-            invalidateVerification()
-            statusMessage =
-                "已从中断的后台传输恢复 \(recovered) 项，" +
-                "均通过原上传端点的文件路径和大小校验"
         }
     }
 
-    /// System URLSession callbacks and BGTaskScheduler invocations run this
-    /// even if no SwiftUI scene became visible. We must refill when already
-    /// uploading: the previous !isRunning guard stranded the queued tail of
-    /// a 223-file archive behind its first submitted batch.
+    private func recoverExactFile(service: WebDAVArchiveService, path: String,
+                                  task: ArchiveTask, source: URL) async throws -> ArchiveResult? {
+        do {
+            let result = try await service.verifyPublishedFile(at: path, expectedBytes: task.fileSize)
+            guard try await service.exactCompare(sourceURL: source, remotePath: path,
+                                                sourceAlreadyScoped: false) else { return nil }
+            return result
+        } catch WebDAVArchiveError.remoteFileNotListed {
+            return nil
+        } catch WebDAVArchiveError.remoteFileSizeMismatch {
+            return nil
+        }
+    }
+
     func refillAfterSystemWake() async -> Bool {
-        guard !isRecoveringOnForeground else {
-            if let running = webDAVSchedulingTask {
-                await running.value
-            }
-            return true
-        }
-        isRecoveringOnForeground = true
-        defer { isRecoveringOnForeground = false }
-
-        await restoreWebDAVBackgroundTasks()
-        guard !Task.isCancelled,
-              TaskStore.shouldResumeArchive(),
-              unresolvedDuplicateCount == 0 else {
-            return !Task.isCancelled
-        }
-
-        await recoverInterruptedPublishedFiles()
-        guard !Task.isCancelled,
-              TaskStore.shouldResumeArchive() else {
-            return false
-        }
-
-        let hasPending = tasks.contains { task in
-            (task.state == .queued || task.state == .paused) &&
-            !task.needsShareFilenameDecision
-        }
-        if !hasPending {
-            if !tasks.contains(where: {
-                $0.state == .uploading || $0.state == .paused ||
-                $0.state == .queued
-            }) {
-                await finishWebDAVBatchIfPossible()
-            }
-            return true
-        }
-
-        // Only the still-queued part needs new work; suspended URLSession
-        // tasks are restored separately and are never submitted twice.
-        for index in tasks.indices
-            where tasks[index].state == .paused {
-            tasks[index].state = .queued
-            tasks[index].errorMessage =
-                "已恢复排队；等待系统提交下一批后台上传"
-        }
-        persistTasks()
-        startWebDAV(retryFailed: false)
-        // A BG task must remain active until the uploads have actually
-        // been handed to the system, not just until the Task was created.
+        guard queueStorageError == nil, !isClosingQueue else { return false }
+        applyBackgroundReceipts()
+        guard queueStorageError == nil else { return false }
+        guard TaskStore.shouldResumeArchive() else { return true }
+        startWebDAV()
         if let scheduling = webDAVSchedulingTask {
-            await scheduling.value
+            await withTaskCancellationHandler {
+                await scheduling.value
+            } onCancel: {
+                scheduling.cancel()
+            }
         }
-        return !Task.isCancelled
+        return !Task.isCancelled && queueStorageError == nil
+    }
+
+    private func resumeForegroundWatchdog() {
+        orchestrator.startForegroundWatchdog { [weak self] in
+            guard let self, UIApplication.shared.applicationState == .active,
+                  TaskStore.shouldResumeArchive(), self.queueStorageError == nil,
+                  !self.orchestrator.isScheduling, !self.isClosingQueue else { return }
+            let now = Date()
+            let runnable = self.tasks.contains { row in
+                if row.state == .uploading || row.state == .paused { return true }
+                if row.state == .failed { return row.nextRetryAt.map { $0 <= now } ?? false }
+                if row.state == .queued && !row.needsShareFilenameDecision {
+                    return !self.duplicateCandidates.contains {
+                        $0.taskID == row.id && $0.decision == .unresolved
+                    }
+                }
+                return false
+            }
+            guard runnable else { return }
+            _ = await self.refillAfterSystemWake()
+        }
     }
 
     func resumeOnForegroundIfNeeded() {
+        resumeForegroundWatchdog()
         Task { @MainActor in
             _ = await refillAfterSystemWake()
         }
     }
 
-    private func restoreWebDAVBackgroundTasks() async {
-        guard settings.transport == .webDAV else { return }
-
-        // Creating the same background session identifier is required even
-        // on a cold start with no visible UIKit scene.
-        WebDAVBackgroundUploadManager.shared.reconnectBackgroundSession()
-        applyBackgroundReceipts()
-
-        let active = await WebDAVBackgroundUploadManager.shared.activeTaskIDs()
-        applyBackgroundReceipts()
-        let userStillWantsTransfer = TaskStore.shouldResumeArchive()
-        let detached = BackgroundTransferReconciliation.reconcile(
-            tasks: &tasks,
-            activeIDs: active,
-            shouldResume: userStillWantsTransfer
-        )
-        // A lost URLSession task has to be checked against its recorded
-        // NAS endpoint before retry; no stale .uploading row may block
-        // the queue indefinitely.
-        isRunning = userStillWantsTransfer &&
-            tasks.contains(where: { $0.state == .uploading })
-        persistTasks()
-        if detached > 0 {
-            statusMessage =
-                "\(detached) 项旧后台任务已失联，改为待核验/恢复；" +
-                "不会直接覆盖 NAS 上的已有文件"
+    func enterBackground() {
+        orchestrator.stopForegroundWatchdog()
+        guard TaskStore.shouldResumeArchive(), queueStorageError == nil, !isClosingQueue else { return }
+        beginBackgroundTask()
+        ArchiveBackgroundTaskScheduler.scheduleIfNeeded()
+        Task { @MainActor in
+            await WebDAVBackgroundUploadManager.shared.handoffForegroundTransfers()
+            _ = await refillAfterSystemWake()
+            endBackgroundTask()
         }
     }
 
+    @discardableResult
+    private func restoreWebDAVBackgroundTasks() async -> Set<UUID> {
+        guard settings.transport == .webDAV, queueStorageError == nil else { return [] }
+        WebDAVBackgroundUploadManager.shared.reconnectBackgroundSession()
+        applyBackgroundReceipts()
+        let active = await WebDAVBackgroundUploadManager.shared.activeTaskIDs()
+        applyBackgroundReceipts()
+        guard queueStorageError == nil else { return active }
+        let settled = Set(tasks.filter { $0.lastAppliedReceiptAt != nil }.map(\.id))
+        _ = BackgroundTransferReconciliation.reconcile(tasks: &tasks,
+            activeIDs: active.subtracting(settled), shouldResume: TaskStore.shouldResumeArchive())
+        _ = persistTasks()
+        return active
+    }
+
     private func finishWebDAVBatchIfPossible() async {
-        guard settings.transport == .webDAV else { return }
+        guard settings.transport == .webDAV, queueStorageError == nil,
+              !isClosingQueue, TaskStore.shouldResumeArchive() else { return }
 
         if tasks.contains(where: {
             $0.state == .uploading ||
             $0.state == .queued ||
-            $0.state == .paused
+            $0.state == .paused ||
+            ($0.state == .failed && $0.nextRetryAt != nil)
         }) {
             return
         }
@@ -1940,11 +1803,16 @@ final class ArchiveViewModel: ObservableObject {
         }
 
         do {
+            let snapshot = tasks
+            let generation = queueGeneration
+            let policy = settings
             let verification = await verifyRecordedWebDAVManifest()
+            guard generation == queueGeneration, tasks == snapshot, policy == settings,
+                  !Task.isCancelled, !isClosingQueue, queueStorageError == nil else { return }
             lastVerification = verification
             TaskStore.saveVerification(verification)
 
-            guard verification.passed else {
+            guard verification.passed, persistTasks() else {
                 statusMessage =
                     "WebDAV 整批校验失败：清单 \(verification.expectedCount) 个 / " +
                     "\(ByteFormat.string(verification.expectedBytes))，NAS 已确认 " +
@@ -1977,6 +1845,12 @@ final class ArchiveViewModel: ObservableObject {
                         continue
                     }
 
+                    if tasks[index].isShareStaging == true {
+                        cleanupShareStaging(at: index)
+                        if !tasks[index].sourceDeleted { deletionFailures += 1 }
+                        guard persistTasks() else { return }
+                        continue
+                    }
                     do {
                         let sourceURL = try resolveBookmark(tasks[index].bookmark)
                         try service.deleteSourceFile(at: sourceURL)
@@ -1987,7 +1861,7 @@ final class ArchiveViewModel: ObservableObject {
                             "NAS 整批校验已通过，但本地文件删除失败：\(error.localizedDescription)"
                     }
 
-                    persistTasks()
+                    guard persistTasks() else { return }
                 }
 
                 if deletionFailures == 0 {
@@ -2244,7 +2118,6 @@ final class ArchiveViewModel: ObservableObject {
             )
             speedSampleDate = now
             speedSampleBytes = currentTotal
-            persistTasks()
         }
     }
 
@@ -2288,29 +2161,35 @@ final class ArchiveViewModel: ObservableObject {
     // Share-sheet staging is disposable, unlike the Photos original.
     // Clean it immediately after the NAS file is verified, even when a
     // different task in the batch later fails. Never delete arbitrary paths.
+    private func discardTaskStaging(_ task: ArchiveTask) throws {
+        guard task.isShareStaging == true, !task.sourceDeleted else { return }
+        let inbox = try FileMannShareGroup.incomingDirectory(createIfMissing: false)
+        let url: URL
+        if let name = task.sourceRelativePath, !name.isEmpty, name != ".", name != "..",
+           (name as NSString).lastPathComponent == name {
+            url = inbox.appendingPathComponent(name)
+        } else {
+            url = try resolveBookmark(task.bookmark)
+        }
+        guard url.deletingLastPathComponent().standardizedFileURL == inbox.standardizedFileURL else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        try FileMannShareFileNaming.discardStagedFile(url)
+    }
+
     private func cleanupShareStaging(at index: Int) {
         guard tasks.indices.contains(index),
               tasks[index].isShareStaging == true,
               tasks[index].state == .completed,
+              tasks[index].verifiedAt != nil,
               !tasks[index].sourceDeleted,
-              let inbox = try? FileMannShareGroup.incomingDirectory(
-                createIfMissing: false
-              ),
-              let url = try? resolveBookmark(tasks[index].bookmark)
-        else { return }
-        guard url.deletingLastPathComponent().standardizedFileURL ==
-                inbox.standardizedFileURL else {
-            return
-        }
-
+              queueStorageError == nil, persistTasks() else { return }
         do {
-            try FileMannShareFileNaming.discardStagedFile(url)
+            try discardTaskStaging(tasks[index])
             tasks[index].sourceDeleted = true
-            tasks[index].errorMessage =
-                "已验证归档；分享暂存文件已清理，相册原件不受影响"
+            tasks[index].errorMessage = "已验证归档；分享暂存已清理，相册原件不受影响"
         } catch {
-            tasks[index].errorMessage =
-                "已验证归档；分享暂存清理失败：\(error.localizedDescription)"
+            tasks[index].errorMessage = "已验证归档；分享暂存清理失败：\(error.localizedDescription)"
         }
     }
 
@@ -2331,8 +2210,20 @@ final class ArchiveViewModel: ObservableObject {
         TaskStore.saveVerification(nil)
     }
 
-    private func persistTasks() {
-        TaskStore.saveTasks(tasks)
+    @discardableResult
+    private func persistTasks() -> Bool {
+        guard queueStorageError == nil else { return false }
+        do {
+            try TaskStore.saveTasksChecked(tasks)
+            return true
+        } catch {
+            queueStorageError = error.localizedDescription
+            TaskStore.setShouldResumeArchive(false)
+            isRunning = false
+            statusMessage = "任务账本写入失败；已停止提交和清理，上传回执与原文件保留。"
+            ArchiveBackgroundTaskScheduler.scheduleIfNeeded()
+            return false
+        }
     }
 
     private func persistLocations() {
@@ -2347,7 +2238,9 @@ final class ArchiveViewModel: ObservableObject {
         guard backgroundTask == .invalid else { return }
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "FileMann archive") { [weak self] in
             Task { @MainActor in
-                self?.pause()
+                // Expiration is not a user Pause; keep durable resume intent.
+                self?.webDAVSchedulingTask?.cancel()
+                self?.endBackgroundTask()
             }
         }
     }
