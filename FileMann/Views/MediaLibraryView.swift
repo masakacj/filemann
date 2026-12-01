@@ -474,6 +474,18 @@ struct MediaLibraryView: View {
             }
             .padding(.vertical, 3)
 
+            if viewModel.lastScanSummary.omittedEntries > 0 {
+                Label(
+                    "目录顶层发现 \(viewModel.lastScanSummary.sourceEntries) 项，" +
+                    "可显示媒体 \(viewModel.items.count) 项；" +
+                    "\(viewModel.lastScanSummary.omittedEntries) 项不是支持的媒体" +
+                    "或是重复路径，不会静默当作已导入。",
+                    systemImage: "info.circle"
+                )
+                .font(.caption2)
+                .foregroundStyle(.orange)
+            }
+
             LazyVStack(alignment: .leading, spacing: 18) {
                 ForEach(gallerySections) { section in
                     VStack(alignment: .leading, spacing: 8) {
