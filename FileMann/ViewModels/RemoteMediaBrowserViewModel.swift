@@ -13,6 +13,8 @@ final class RemoteMediaBrowserViewModel: ObservableObject {
 
     let settings: SMBSettings
     let password: String
+    private var loadToken = LatestLoadToken()
+
     let rootPath: String
 
     init(settings: SMBSettings, password: String) {
@@ -28,6 +30,7 @@ final class RemoteMediaBrowserViewModel: ObservableObject {
 
     func load(path: String? = nil) {
         let target = normalize(path ?? currentPath)
+        let requestID = loadToken.begin()
         currentPath = target
         isLoading = true
         errorMessage = nil
@@ -45,6 +48,9 @@ final class RemoteMediaBrowserViewModel: ObservableObject {
                 )
 
                 let values = try await service.listRemoteMedia(at: target)
+                // A late result from the previous folder must never
+                // overwrite the current directory's listing.
+                guard loadToken.isCurrent(requestID) else { return }
                 resolvedBaseURL = service.baseURLString
                 endpointLabel = service.endpointLabel
                 endpointTitle = settings.webDAVTitle(
@@ -59,12 +65,15 @@ final class RemoteMediaBrowserViewModel: ObservableObject {
                     $0.kind == .other
                 }.count
             } catch {
+                guard loadToken.isCurrent(requestID) else { return }
                 entries = []
                 otherFileCount = 0
                 errorMessage = error.localizedDescription
             }
 
-            isLoading = false
+            if loadToken.isCurrent(requestID) {
+                isLoading = false
+            }
         }
     }
 
