@@ -94,3 +94,20 @@ enum BackgroundTransferReconciliation {
         return detachedCount
     }
 }
+
+
+/// Avoid a slower old NAS/media scan overwriting the newest 156-item
+/// snapshot with an older 150-item result. Used independently by each
+/// browser/view model and safe across overlapping async loads.
+struct LatestLoadToken {
+    private var sequence: UInt64 = 0
+
+    mutating func begin() -> UInt64 {
+        sequence &+= 1
+        return sequence
+    }
+
+    func isCurrent(_ token: UInt64) -> Bool {
+        token == sequence
+    }
+}
