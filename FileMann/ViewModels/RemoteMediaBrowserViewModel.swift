@@ -3,6 +3,7 @@ import Foundation
 @MainActor
 final class RemoteMediaBrowserViewModel: ObservableObject {
     @Published var entries: [RemoteMediaEntry] = []
+    @Published var otherFileCount = 0
     @Published var currentPath: String
     @Published var isLoading = false
     @Published var errorMessage: String?
@@ -49,13 +50,17 @@ final class RemoteMediaBrowserViewModel: ObservableObject {
                 endpointTitle = settings.webDAVTitle(
                     for: service.baseURLString
                 )
-                entries = values.filter {
-                    $0.kind == .folder ||
-                    $0.kind == .image ||
-                    $0.kind == .video
-                }
+                // Preserve every entry returned by the NAS (including
+                // unsupported media extensions). Old code quietly hid
+                // .other files, which could turn 156 real entries into
+                // only 150 displayed cards with no explanation.
+                entries = values
+                otherFileCount = values.filter {
+                    $0.kind == .other
+                }.count
             } catch {
                 entries = []
+                otherFileCount = 0
                 errorMessage = error.localizedDescription
             }
 
