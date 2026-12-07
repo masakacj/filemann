@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import UniformTypeIdentifiers
 
 /// Selects the highest-fidelity representation actually advertised by an
@@ -53,34 +54,109 @@ enum FileMannMediaRepresentation {
         }) ?? supported.first
     }
 
+    // HEIF is ISO BMFF: a major brand and zero or more compatible
+    // brands. A generic container brand alone does not identify HEVC.
+    private static let hevcImageBrands: Set<String> = [
+        "heic", "heix", "hevc", "hevx", "heim", "heis",
+        "hevm", "hevs", "heif"
+    ]
+    private static let headerBudget = 64 * 1024
+
+    private static func unsigned32(_ bytes: [UInt8], at offset: Int) -> UInt32 {
+        bytes[offset..<(offset + 4)].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+    }
+
+    private static func fileTypeBrands(_ header: Data) -> Set<String> {
+        let bytes = Array(header.prefix(headerBudget))
+        var offset = 0
+        while bytes.count - offset >= 8 {
+            let size = UInt64(unsigned32(bytes, at: offset))
+            let kind = String(decoding: bytes[(offset + 4)..<(offset + 8)], as: UTF8.self)
+            var boxHeader = 8
+            var length = size
+            if size == 1 {
+                guard bytes.count - offset >= 16 else { return [] }
+                boxHeader = 16
+                length = (UInt64(unsigned32(bytes, at: offset + 8)) << 32) |
+                    UInt64(unsigned32(bytes, at: offset + 12))
+            }
+            guard length >= UInt64(boxHeader),
+                  length <= UInt64(bytes.count - offset) else { return [] }
+            let end = offset + Int(length)
+            if kind == "ftyp" {
+                let start = offset + boxHeader
+                guard end - start >= 8, (end - start - 8) % 4 == 0 else { return [] }
+                var brands: Set<String> = [
+                    String(decoding: bytes[start..<(start + 4)], as: UTF8.self)
+                ]
+                var cursor = start + 8 // skip minor version
+                while cursor < end {
+                    brands.insert(String(decoding: bytes[cursor..<(cursor + 4)], as: UTF8.self))
+                    cursor += 4
+                }
+                return brands
+            }
+            // Some valid containers have a small padding box before ftyp.
+            guard ["free", "skip", "wide"].contains(kind) else { return [] }
+            offset = end
+        }
+        return []
+    }
+
     static func fileSignature(at url: URL) throws -> FileSignature {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
-        let header = file.readData(ofLength: 32)
-        return signature(of: header)
+        let header = try file.read(upToCount: headerBudget) ?? Data()
+        let result = signature(of: header)
+        if result != .other { return result }
+        // Generic mif1/msf1 can represent non-HEVC images (e.g. AVIF).
+        // Use ImageIO's actual identified type, not the filename or UTI
+        // advertised by Photos, for a structural-only HEIF container.
+        let brands = fileTypeBrands(header)
+        guard !brands.isEmpty,
+              brands.isDisjoint(with: ["avif", "avis"]),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let detected = CGImageSourceGetType(source) as String? else {
+            return .other
+        }
+        return isHEICType(detected) ? .heic : .other
     }
 
     static func signature(of header: Data) -> FileSignature {
-        let bytes = Array(header.prefix(32))
-        if bytes.count >= 3, Array(bytes.prefix(3)) == [0xFF, 0xD8, 0xFF] {
+        let prefix = Array(header.prefix(8))
+        if prefix.count >= 3, Array(prefix.prefix(3)) == [0xFF, 0xD8, 0xFF] {
             return .jpeg
         }
-        if bytes.count >= 8,
-           Array(bytes.prefix(8)) ==
-                [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+        if prefix == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
             return .png
         }
-        if bytes.count >= 12,
-           Array(bytes[4..<8]) == [0x66, 0x74, 0x79, 0x70] {
-            let brand = String(
-                decoding: bytes[8..<12], as: UTF8.self
-            ).lowercased()
-            if ["heic", "heix", "hevc", "hevx", "heim",
-                "heis", "mif1", "msf1"].contains(brand) {
-                return .heic
-            }
+        let brands = fileTypeBrands(header)
+        if !brands.isDisjoint(with: hevcImageBrands),
+           brands.isDisjoint(with: ["avif", "avis"]) {
+            return .heic
         }
         return .other
+    }
+
+    static func isHEICType(_ identifier: String) -> Bool {
+        identifier == UTType.heic.identifier || identifier == UTType.heif.identifier
+    }
+
+    /// Hold the provider's read coordination for signature, metadata,
+    /// byte hashing and the actual copy. Never use its callback URL later.
+    static func coordinatedRead<T>(at url: URL, _ read: (URL) throws -> T) throws -> T {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        var coordinationError: NSError?
+        var result: Result<T, Error>?
+        NSFileCoordinator(filePresenter: nil).coordinate(
+            readingItemAt: url, options: [], error: &coordinationError
+        ) { coordinated in
+            result = Result { try read(coordinated) }
+        }
+        if let result { return try result.get() }
+        if let coordinationError { throw coordinationError }
+        throw RepresentationError.missingMedia
     }
 
     static func verifyOriginalRepresentation(
@@ -90,7 +166,7 @@ enum FileMannMediaRepresentation {
     ) throws -> FileSignature {
         let signature = try fileSignature(at: url)
         let type = UTType(typeIdentifier)
-        let heicRequested = type == .heic || type == .heif
+        let heicRequested = isHEICType(typeIdentifier)
         let claimedHEIC = [url.lastPathComponent, suggestedName ?? ""]
             .contains { name in
                 let ext = (name as NSString).pathExtension.lowercased()
@@ -100,70 +176,98 @@ enum FileMannMediaRepresentation {
         if signature == .jpeg && (heicRequested || claimedHEIC) {
             throw RepresentationError.convertedHEICToJPEG
         }
-        if heicRequested && signature != .heic {
+        if (heicRequested || (claimedHEIC && type?.conforms(to: .image) == true)) && signature != .heic {
             throw RepresentationError.mismatchedHEICData
         }
         return signature
     }
 
-    /// NSItemProvider's temporary URL is only valid inside its callback.
-    /// Complete staging before resuming the continuation.
+    /// In-place and copied representations can behave differently for
+    /// Photos/iCloud. Retry only the requested original-format family:
+    /// no JPEG downgrade when the preferred representation is HEIC.
+    static func candidateTypeIdentifiers(from registered: [String]) -> [String] {
+        guard let first = preferredTypeIdentifier(from: registered) else { return [] }
+        guard isHEICType(first) else { return [first] }
+        var result = [first]
+        for id in registered where isHEICType(id) && !result.contains(id) {
+            result.append(id)
+        }
+        return result
+    }
+
+    static func tryOriginalRepresentations<T>(
+        registered: [String],
+        load: (String, Bool) async throws -> T
+    ) async throws -> T {
+        var lastError: Error = RepresentationError.missingMedia
+        var formatError: RepresentationError?
+        for identifier in candidateTypeIdentifiers(from: registered) {
+            for inPlace in [true, false] {
+                try Task.checkCancellation()
+                do { return try await load(identifier, inPlace) }
+                catch is CancellationError { throw CancellationError() }
+                catch {
+                    lastError = error
+                    if let format = error as? RepresentationError {
+                        switch format {
+                        case .convertedHEICToJPEG, .mismatchedHEICData:
+                            formatError = format
+                        case .missingMedia: break
+                        }
+                    }
+                }
+            }
+        }
+        // A concrete format mismatch is more informative than a later
+        // provider's generic "no file" error.
+        if let formatError { throw formatError }
+        throw lastError
+    }
+
+    static func withProviderFile<T>(
+        _ provider: NSItemProvider,
+        process: @escaping (URL, String) throws -> T
+    ) async throws -> T {
+        try await tryOriginalRepresentations(
+            registered: provider.registeredTypeIdentifiers
+        ) { identifier, inPlace in
+            try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<T, Error>) in
+                func receive(_ url: URL?, _ error: Error?) {
+                    guard let url else {
+                        continuation.resume(throwing: error ?? RepresentationError.missingMedia)
+                        return
+                    }
+                    // The work must finish before the provider callback returns.
+                    continuation.resume(with: Result {
+                        try process(url, identifier)
+                    })
+                }
+                if inPlace {
+                    provider.loadInPlaceFileRepresentation(forTypeIdentifier: identifier) {
+                        url, _, error in receive(url, error)
+                    }
+                } else {
+                    provider.loadFileRepresentation(forTypeIdentifier: identifier) {
+                        url, error in receive(url, error)
+                    }
+                }
+            }
+        }
+    }
+
     static func stageProvider(
         _ provider: NSItemProvider,
         selectionIndex: Int,
         inbox: URL,
         originalFilenameHint: String? = nil
     ) async throws -> URL {
-        guard let identifier = preferredTypeIdentifier(
-            from: provider.registeredTypeIdentifiers
-        ) else {
-            throw RepresentationError.missingMedia
-        }
-        return try await withCheckedThrowingContinuation {
-            (continuation: CheckedContinuation<URL, Error>) in
-            provider.loadInPlaceFileRepresentation(
-                forTypeIdentifier: identifier
-            ) { url, _, _ in
-                if let url {
-                    do {
-                        let staged = try FileMannShareFileNaming.stageForQueue(
-                            sourceURL: url,
-                            suggestedName: originalFilenameHint ??
-                                provider.suggestedName,
-                            typeIdentifier: identifier,
-                            selectionIndex: selectionIndex,
-                            in: inbox
-                        )
-                        continuation.resume(returning: staged)
-                    } catch {
-                        continuation.resume(throwing: error)
-                    }
-                    return
-                }
-                provider.loadFileRepresentation(
-                    forTypeIdentifier: identifier
-                ) { temporaryURL, error in
-                    guard let temporaryURL else {
-                        continuation.resume(
-                            throwing: error ?? RepresentationError.missingMedia
-                        )
-                        return
-                    }
-                    do {
-                        let staged = try FileMannShareFileNaming.stageForQueue(
-                            sourceURL: temporaryURL,
-                            suggestedName: originalFilenameHint ??
-                                provider.suggestedName,
-                            typeIdentifier: identifier,
-                            selectionIndex: selectionIndex,
-                            in: inbox
-                        )
-                        continuation.resume(returning: staged)
-                    } catch {
-                        continuation.resume(throwing: error)
-                    }
-                }
-            }
+        let name = originalFilenameHint ?? provider.suggestedName
+        return try await withProviderFile(provider) { url, identifier in
+            try FileMannShareFileNaming.stageForQueue(
+                sourceURL: url, suggestedName: name,
+                typeIdentifier: identifier, selectionIndex: selectionIndex, in: inbox
+            )
         }
     }
 }

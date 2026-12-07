@@ -311,63 +311,40 @@ enum FileMannShareFileNaming {
         selectionIndex: Int,
         in inbox: URL
     ) throws -> URL {
-        // The provider's source may be a security-scoped URL. The signature
-        // probe and the copy must happen while this scope is open.
-        let scoped = sourceURL.startAccessingSecurityScopedResource()
-        defer {
-            if scoped {
-                sourceURL.stopAccessingSecurityScopedResource()
-            }
-        }
-
-        // Never label transcoded JPEG bytes as a HEIC original. The share
-        // host controls which representations it vends; the extension
-        // cannot reverse a JPEG conversion by renaming the file.
-        let signature = try FileMannMediaRepresentation
-            .verifyOriginalRepresentation(
-                at: sourceURL,
+        return try FileMannMediaRepresentation.coordinatedRead(at: sourceURL) { coordinated in
+            // Signature detection, metadata inspection and staging share
+            // the provider's single coordinated read window.
+            let signature = try FileMannMediaRepresentation.verifyOriginalRepresentation(
+                at: coordinated, typeIdentifier: typeIdentifier,
+                suggestedName: suggestedName ?? sourceURL.lastPathComponent
+            )
+            let resolved = resolveStagedName(
+                suggestedName: suggestedName,
+                sourceFilename: sourceURL.lastPathComponent,
                 typeIdentifier: typeIdentifier,
-                suggestedName: suggestedName
+                signature: signature,
+                embeddedFilename: embeddedDocumentFilename(at: coordinated, signature: signature)
             )
-        // For many iOS Photos shares suggestedName is nil, extensionless
-        // or "shared-media.mp4" even though Photos stores an original name.
-        // Try exact provided names, ImageIO DocumentName and finally a
-        // proven basename + actual format; never guess from selection order.
-        let resolved = resolveStagedName(
-            suggestedName: suggestedName,
-            sourceFilename: sourceURL.lastPathComponent,
-            typeIdentifier: typeIdentifier,
-            signature: signature,
-            embeddedFilename: embeddedDocumentFilename(
-                at: sourceURL, signature: signature
+            let filename = resolved?.value ?? temporaryPlaceholder(
+                for: typeIdentifier, actualFormat: signature
             )
-        )
-        let filename = resolved?.value ?? temporaryPlaceholder(
-            for: typeIdentifier, actualFormat: signature
-        )
-        let unresolved = resolved == nil
-
-        let staged = try stage(
-            sourceURL: sourceURL,
-            suggestedName: filename,
-            typeIdentifier: typeIdentifier,
-            in: inbox
-        )
-        do {
-            let metadata = StagedMetadata(
-                selectionIndex: selectionIndex,
-                needsFilenameDecision: unresolved,
-                inferredExtension: resolved?.inferredExtension
+            let staged = try copyCoordinatedFile(
+                sourceURL: coordinated, filename: filename, in: inbox
             )
-            try JSONEncoder().encode(metadata).write(
-                to: metadataURL(for: staged),
-                options: .atomic
-            )
-            return staged
-        } catch {
-            try? FileManager.default.removeItem(at: staged)
-            try? FileManager.default.removeItem(at: metadataURL(for: staged))
-            throw error
+            do {
+                let metadata = StagedMetadata(
+                    selectionIndex: selectionIndex,
+                    needsFilenameDecision: resolved == nil,
+                    inferredExtension: resolved?.inferredExtension
+                )
+                try JSONEncoder().encode(metadata).write(
+                    to: metadataURL(for: staged), options: .atomic
+                )
+                return staged
+            } catch {
+                try? discardStagedFile(staged)
+                throw error
+            }
         }
     }
 
@@ -420,41 +397,29 @@ enum FileMannShareFileNaming {
             sourceFilename: sourceURL.lastPathComponent,
             typeIdentifier: typeIdentifier
         )
+        return try FileMannMediaRepresentation.coordinatedRead(at: sourceURL) { coordinated in
+            try copyCoordinatedFile(sourceURL: coordinated, filename: filename, in: inbox)
+        }
+    }
+
+    /// The caller already holds NSFileCoordinator read access. Do not
+    /// nest a second coordinator, and do not re-resolve the filename.
+    private static func copyCoordinatedFile(
+        sourceURL: URL, filename: String, in inbox: URL
+    ) throws -> URL {
         let destination = inbox.appendingPathComponent(
             UUID().uuidString.lowercased() + "__" + filename
         )
-
-        let scoped = sourceURL.startAccessingSecurityScopedResource()
-        defer {
-            if scoped {
-                sourceURL.stopAccessingSecurityScopedResource()
-            }
-        }
-        var coordinationError: NSError?
-        var transferError: Error?
-        NSFileCoordinator(filePresenter: nil).coordinate(
-            readingItemAt: sourceURL,
-            options: [],
-            error: &coordinationError
-        ) { coordinated in
+        do {
             do {
-                do {
-                    try FileManager.default.linkItem(
-                        at: coordinated, to: destination
-                    )
-                } catch {
-                    try FileManager.default.copyItem(
-                        at: coordinated, to: destination
-                    )
-                }
+                try FileManager.default.linkItem(at: sourceURL, to: destination)
             } catch {
-                transferError = error
+                try FileManager.default.copyItem(at: sourceURL, to: destination)
             }
-        }
-        if let issue = transferError ?? coordinationError {
+            return destination
+        } catch {
             try? FileManager.default.removeItem(at: destination)
-            throw issue
+            throw error
         }
-        return destination
     }
 }
