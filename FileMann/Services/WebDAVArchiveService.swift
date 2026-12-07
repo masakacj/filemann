@@ -100,6 +100,9 @@ final class WebDAVArchiveService {
     private let session: URLSession
     private let baseURL: URL
     private var cachedRemoteInventory: [RemoteFileInfo]?
+    private let inventoryLock = NSLock()
+    private var publishedDuringScan: [String: RemoteFileInfo] = [:]
+    private var inventoryGeneration = 0
     // One successful write probe establishes the archive root. Newly
     // created nested parent folders need only be checked once per batch.
     private var preparedUploadDirectories = Set<String>()
@@ -911,7 +914,7 @@ final class WebDAVArchiveService {
                 http.statusCode == 404 else {
             throw WebDAVArchiveError.unexpectedStatus(http.statusCode)
         }
-        cachedRemoteInventory = nil
+        invalidateRemoteInventory()
     }
 
     func deleteSourceFile(at url: URL) throws {
@@ -992,13 +995,47 @@ final class WebDAVArchiveService {
     /// The same batch reuses the inventory, but must see new NAS files if
     /// additional user media is queued while uploads are in progress.
     func invalidateRemoteInventory() {
+        inventoryLock.lock()
+        defer { inventoryLock.unlock() }
         cachedRemoteInventory = nil
+        publishedDuringScan.removeAll()
+        inventoryGeneration += 1
+    }
+
+    func recordPublishedFile(path: String, size: Int64) {
+        let entry = RemoteFileInfo(path: path, name: (path as NSString).lastPathComponent, size: size)
+        inventoryLock.lock()
+        defer { inventoryLock.unlock() }
+        if var cached = cachedRemoteInventory {
+            cached.removeAll { $0.path == path }
+            cached.append(entry)
+            cachedRemoteInventory = cached
+        } else {
+            publishedDuringScan[path] = entry
+        }
+    }
+
+    private func inventorySnapshot() -> (files: [RemoteFileInfo]?, generation: Int) {
+        inventoryLock.lock()
+        defer { inventoryLock.unlock() }
+        return (cachedRemoteInventory, inventoryGeneration)
+    }
+
+    private func storeInventory(_ files: [RemoteFileInfo], generation: Int) -> [RemoteFileInfo]? {
+        inventoryLock.lock()
+        defer { inventoryLock.unlock() }
+        guard generation == inventoryGeneration else { return nil }
+        var indexed = Dictionary(files.map { ($0.path, $0) }, uniquingKeysWith: { _, newer in newer })
+        for (path, entry) in publishedDuringScan { indexed[path] = entry }
+        let result = Array(indexed.values)
+        cachedRemoteInventory = result
+        publishedDuringScan.removeAll()
+        return result
     }
 
     private func remoteInventory() async throws -> [RemoteFileInfo] {
-        if let cachedRemoteInventory {
-            return cachedRemoteInventory
-        }
+        let snapshot = inventorySnapshot()
+        if let files = snapshot.files { return files }
 
         // QNAP / Apache WebDAV may reject Depth: infinity (HTTP 403)
         // even when Depth: 0 and Depth: 1 both work. Walk one directory
@@ -1044,11 +1081,12 @@ final class WebDAVArchiveService {
             }
         }
 
-        cachedRemoteInventory = files
-        return files
+        if let merged = storeInventory(files, generation: snapshot.generation) { return merged }
+        try Task.checkCancellation()
+        return try await remoteInventory()
     }
 
-    private func exactCompare(
+    func exactCompare(
         sourceURL: URL,
         remotePath: String,
         sourceAlreadyScoped: Bool
@@ -1070,6 +1108,9 @@ final class WebDAVArchiveService {
         let (temporaryURL, response) = try await session.download(
             for: request
         )
+        // URLSession's downloaded comparison file is ours to remove.
+        // Do so on success, mismatch, cancellation and HTTP error alike.
+        defer { try? FileManager.default.removeItem(at: temporaryURL) }
         try validate(response)
 
         let local = try FileHandle(forReadingFrom: sourceURL)

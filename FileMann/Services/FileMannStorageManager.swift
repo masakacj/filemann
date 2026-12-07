@@ -146,7 +146,7 @@ actor FileMannStorageManager {
     /// performed here, at deletion time, across all three sessions.
     func clearFinishedArchiveTemporaryFiles()
         async throws -> FileMannTemporaryCleanupResult {
-        guard TaskStore.loadTasks().isEmpty else {
+        guard try TaskStore.loadTasksChecked().isEmpty else {
             throw TemporaryCleanupError.queueNotEmpty
         }
         guard !TaskStore.shouldResumeArchive(),
@@ -156,6 +156,11 @@ actor FileMannStorageManager {
         guard !(await WebDAVBackgroundUploadManager.shared
             .hasAnySubmittedTasks()) else {
             throw TemporaryCleanupError.activeBackgroundTransfer
+        }
+        guard try TaskStore.loadTasksChecked().isEmpty,
+              !TaskStore.shouldResumeArchive(),
+              WebDAVBackgroundReceiptStore.load().isEmpty else {
+            throw TemporaryCleanupError.pendingRecovery
         }
         return FileMannTemporaryStorage.removeStaleFiles()
     }

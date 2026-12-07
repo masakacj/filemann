@@ -3,6 +3,7 @@ import Foundation
 @MainActor
 final class RemoteMediaBrowserViewModel: ObservableObject {
     @Published var entries: [RemoteMediaEntry] = []
+    @Published var otherFileCount = 0
     @Published var currentPath: String
     @Published var isLoading = false
     @Published var errorMessage: String?
@@ -12,6 +13,8 @@ final class RemoteMediaBrowserViewModel: ObservableObject {
 
     let settings: SMBSettings
     let password: String
+    private var loadToken = LatestLoadToken()
+
     let rootPath: String
 
     init(settings: SMBSettings, password: String) {
@@ -27,6 +30,7 @@ final class RemoteMediaBrowserViewModel: ObservableObject {
 
     func load(path: String? = nil) {
         let target = normalize(path ?? currentPath)
+        let requestID = loadToken.begin()
         currentPath = target
         isLoading = true
         errorMessage = nil
@@ -44,22 +48,32 @@ final class RemoteMediaBrowserViewModel: ObservableObject {
                 )
 
                 let values = try await service.listRemoteMedia(at: target)
+                // A late result from the previous folder must never
+                // overwrite the current directory's listing.
+                guard loadToken.isCurrent(requestID) else { return }
                 resolvedBaseURL = service.baseURLString
                 endpointLabel = service.endpointLabel
                 endpointTitle = settings.webDAVTitle(
                     for: service.baseURLString
                 )
-                entries = values.filter {
-                    $0.kind == .folder ||
-                    $0.kind == .image ||
-                    $0.kind == .video
-                }
+                // Preserve every entry returned by the NAS (including
+                // unsupported media extensions). Old code quietly hid
+                // .other files, which could turn 156 real entries into
+                // only 150 displayed cards with no explanation.
+                entries = values
+                otherFileCount = values.filter {
+                    $0.kind == .other
+                }.count
             } catch {
+                guard loadToken.isCurrent(requestID) else { return }
                 entries = []
+                otherFileCount = 0
                 errorMessage = error.localizedDescription
             }
 
-            isLoading = false
+            if loadToken.isCurrent(requestID) {
+                isLoading = false
+            }
         }
     }
 

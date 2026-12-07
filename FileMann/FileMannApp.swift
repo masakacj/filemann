@@ -65,7 +65,7 @@ struct FileMannApp: App {
                         viewModel.resumeOnForegroundIfNeeded()
                         Task { await updater.checkAutomatically() }
                     } else if phase == .background {
-                        ArchiveBackgroundTaskScheduler.scheduleIfNeeded()
+                        viewModel.enterBackground()
                     }
                 }
                 .task {

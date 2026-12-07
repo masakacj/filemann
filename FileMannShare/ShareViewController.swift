@@ -208,10 +208,31 @@ final class ShareViewController: UIViewController {
         let providers = sharedProviders()
         var summary = ShareImportSummary(received: providers.count)
 
+        // Save an audit BEFORE starting the first file. If the extension
+        // is killed mid-batch, the main app can distinguish processed,
+        // staged and never-delivered/never-processed items.
+        var audit = FileMannShareImportAudit(
+            receivedCount: providers.count
+        )
+        try FileMannShareImportAudit.save(audit, in: inbox)
+
         for (index, incoming) in providers.enumerated() {
             try Task.checkCancellation()
             let provider = incoming.provider
             let processed = index + 1
+            defer {
+                audit.processedCount = processed
+                audit.stagedCount = summary.imported
+                audit.failedCount = summary.failed
+                audit.unsupportedCount = summary.unsupported
+                audit.awaitingNamesCount = summary.awaitingNames
+                audit.updatedAt = Date()
+                do {
+                    try FileMannShareImportAudit.save(audit, in: inbox)
+                } catch {
+                    NSLog("FileMann share audit save failed: %@", error.localizedDescription)
+                }
+            }
             info.text =
                 "正在处理 \(processed)/\(providers.count) 项 · " +
                 "已暂存 \(summary.imported) 项 · " +
@@ -260,6 +281,14 @@ final class ShareViewController: UIViewController {
             batchProgress.progress =
                 Float(processed) / Float(max(1, providers.count))
         }
+        audit.processedCount = providers.count
+        audit.stagedCount = summary.imported
+        audit.failedCount = summary.failed
+        audit.unsupportedCount = summary.unsupported
+        audit.awaitingNamesCount = summary.awaitingNames
+        audit.finished = true
+        audit.updatedAt = Date()
+        try FileMannShareImportAudit.save(audit, in: inbox)
         return summary
     }
 
