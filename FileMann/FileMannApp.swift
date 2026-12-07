@@ -39,6 +39,7 @@ struct FileMannApp: App {
     private var appDelegate
 
     @StateObject private var viewModel: ArchiveViewModel
+    @StateObject private var updater = FileMannUpdateController()
 
     init() {
         UITestBootstrap.applyIfNeeded()
@@ -51,6 +52,7 @@ struct FileMannApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(viewModel)
+                .environmentObject(updater)
                 .preferredColorScheme(.dark)
                 .onAppear {
                     _ = try? FileMannShared.inboxDirectory()
@@ -61,6 +63,7 @@ struct FileMannApp: App {
                     if phase == .active {
                         viewModel.importShareInbox()
                         viewModel.resumeOnForegroundIfNeeded()
+                        Task { await updater.checkAutomatically() }
                     } else if phase == .background {
                         ArchiveBackgroundTaskScheduler.scheduleIfNeeded()
                     }
@@ -69,6 +72,11 @@ struct FileMannApp: App {
                     await FileMannCacheManager.shared
                         .prepareAtLaunch()
                     viewModel.syncConfigCenter(silent: true)
+                }
+                .task {
+                    if scenePhase == .active {
+                        await updater.checkAutomatically()
+                    }
                 }
         }
     }

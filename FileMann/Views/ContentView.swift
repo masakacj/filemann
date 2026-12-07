@@ -20,6 +20,9 @@ struct ContentView: View {
                     Label("传输", systemImage: "arrow.up.arrow.down")
                 }
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            FileMannUpdateBanner()
+        }
         .preferredColorScheme(.dark)
         .sheet(
             isPresented: $archiveViewModel.isShowingSettings
