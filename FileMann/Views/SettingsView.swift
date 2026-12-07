@@ -28,6 +28,8 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                FileMannUpdateSettingsSection()
+
                 Section {
                     SecureField(
                         "固定密码", text: $viewModel.configCenterPassword
