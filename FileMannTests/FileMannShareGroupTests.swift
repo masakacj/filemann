@@ -459,6 +459,73 @@ final class FileMannShareGroupTests: XCTestCase {
         ))
     }
 
+    private func fileTypeBox(major: String, compatible: [String]) -> Data {
+        let size = 16 + compatible.count * 4
+        var bytes: [UInt8] = [UInt8((size >> 24) & 255),
+                              UInt8((size >> 16) & 255),
+                              UInt8((size >> 8) & 255), UInt8(size & 255)]
+        bytes += Array("ftyp".utf8)
+        bytes += Array(major.utf8)
+        bytes += [0, 0, 0, 0]
+        for brand in compatible { bytes += Array(brand.utf8) }
+        return Data(bytes)
+    }
+
+    func testHEICCompatibleBrandBeyondOld32ByteProbe() throws {
+        let header = fileTypeBox(major: "iso8",
+            compatible: ["mif1", "miaf", "MiHB", "MiHE", "heic"])
+        XCTAssertEqual(FileMannMediaRepresentation.signature(of: header), .heic)
+        XCTAssertEqual(FileMannMediaRepresentation.signature(of:
+            Data([0, 0, 0, 8] + Array("free".utf8)) + header), .heic)
+        XCTAssertEqual(FileMannMediaRepresentation.signature(of:
+            fileTypeBox(major: "mif1", compatible: ["avif", "miaf"])), .other)
+        XCTAssertEqual(FileMannMediaRepresentation.signature(of:
+            fileTypeBox(major: "qt  ", compatible: [])), .other)
+        XCTAssertEqual(FileMannMediaRepresentation.signature(of:
+            fileTypeBox(major: "mif1", compatible: [])), .other)
+        XCTAssertEqual(FileMannMediaRepresentation.signature(of:
+            Data(header.dropLast())), .other)
+    }
+
+    func testHEICProviderRetriesAlternateReadAndOriginalType() async throws {
+        let types = [UTType.jpeg.identifier, UTType.heic.identifier, UTType.heif.identifier]
+        var attempts: [String] = []
+        let value: String = try await FileMannMediaRepresentation.tryOriginalRepresentations(
+            registered: types
+        ) { type, inPlace in
+            attempts.append(type + (inPlace ? ":in-place" : ":copy"))
+            if type == UTType.heif.identifier && !inPlace {
+                return "original"
+            }
+            throw FileMannMediaRepresentation.RepresentationError.mismatchedHEICData
+        }
+        XCTAssertEqual(value, "original")
+        XCTAssertEqual(attempts, [
+            UTType.heic.identifier + ":in-place", UTType.heic.identifier + ":copy",
+            UTType.heif.identifier + ":in-place", UTType.heif.identifier + ":copy"
+        ])
+    }
+
+    func testHEICProviderNeverFallsBackToJPEGAndRetainsFormatError() async {
+        var attempts: [String] = []
+        do {
+            let _: String = try await FileMannMediaRepresentation.tryOriginalRepresentations(
+                registered: [UTType.jpeg.identifier, UTType.heic.identifier]
+            ) { type, inPlace in
+                attempts.append(type)
+                if inPlace {
+                    throw FileMannMediaRepresentation.RepresentationError.convertedHEICToJPEG
+                }
+                throw FileMannMediaRepresentation.RepresentationError.missingMedia
+            }
+            XCTFail("Expected original-format failure")
+        } catch FileMannMediaRepresentation.RepresentationError.convertedHEICToJPEG {
+            XCTAssertEqual(attempts, [UTType.heic.identifier, UTType.heic.identifier])
+        } catch {
+            XCTFail("Lost original format error: \(error)")
+        }
+    }
+
     func testActualHEICBytesAreNotJPEG() throws {
         let heicHeader = Data(
             [0, 0, 0, 24] + Array("ftypheic".utf8) +
@@ -502,7 +569,7 @@ final class FileMannShareGroupTests: XCTestCase {
 
     func testHEICBytesKeepRealHEICFilenameDespitePhotosJPGSuggestion() throws {
         let header = Data(
-            [0, 0, 0, 24] + Array("ftypheic".utf8) +
+            [0, 0, 0, 20] + Array("ftypheic".utf8) +
             Array(repeating: UInt8(0), count: 8)
         )
         let folder = FileManager.default.temporaryDirectory
@@ -565,7 +632,7 @@ final class FileMannShareGroupTests: XCTestCase {
 
         let unnamed = root.appendingPathComponent("shared-media.heic")
         let body = Data(
-            [0, 0, 0, 24] + Array("ftypheic".utf8) +
+            [0, 0, 0, 20] + Array("ftypheic".utf8) +
             Array(repeating: UInt8(0), count: 8)
         )
         try body.write(to: unnamed)

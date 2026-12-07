@@ -59,19 +59,13 @@ struct PhotoFilenameRecoveryPicker: UIViewControllerRepresentable {
                         .originalFilename(
                             assetIdentifier: result.assetIdentifier,
                             provider: result.itemProvider
-                        ),
-                        let identifier = FileMannMediaRepresentation
-                            .preferredTypeIdentifier(
-                                from: result.itemProvider
-                                    .registeredTypeIdentifiers
-                            ) else {
+                        ) else {
                         unavailable += 1
                         continue
                     }
                     do {
                         let fingerprint = try await fingerprint(
                             provider: result.itemProvider,
-                            identifier: identifier,
                             originalName: filename
                         )
                         matches.append(PhotoFilenameRecoveryCandidate(
@@ -94,58 +88,23 @@ struct PhotoFilenameRecoveryPicker: UIViewControllerRepresentable {
 
         private func fingerprint(
             provider: NSItemProvider,
-            identifier: String,
             originalName: String
         ) async throws -> Fingerprint {
-            try await withCheckedThrowingContinuation {
-                (continuation: CheckedContinuation<Fingerprint, Error>) in
-
-                func processFile(_ url: URL) {
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    defer {
-                        if scoped { url.stopAccessingSecurityScopedResource() }
+            try await FileMannMediaRepresentation.withProviderFile(provider) {
+                url, actualIdentifier in
+                try FileMannMediaRepresentation.coordinatedRead(at: url) { coordinated in
+                    _ = try FileMannMediaRepresentation.verifyOriginalRepresentation(
+                        at: coordinated, typeIdentifier: actualIdentifier,
+                        suggestedName: originalName
+                    )
+                    let info = try coordinated.resourceValues(forKeys: [.fileSizeKey])
+                    guard let size = info.fileSize, size > 0 else {
+                        throw WebDAVArchiveError.sourceUnavailable
                     }
-                    do {
-                        _ = try FileMannMediaRepresentation
-                            .verifyOriginalRepresentation(
-                                at: url,
-                                typeIdentifier: identifier,
-                                suggestedName: originalName
-                            )
-                        let info = try url.resourceValues(
-                            forKeys: [.fileSizeKey]
-                        )
-                        guard let size = info.fileSize, size > 0 else {
-                            throw WebDAVArchiveError.sourceUnavailable
-                        }
-                        let hash = try ArchiveSourceFingerprint.sha256(
-                            of: url, expectedBytes: Int64(size)
-                        )
-                        continuation.resume(returning: Fingerprint(
-                            bytes: Int64(size), sha256: hash
-                        ))
-                    } catch {
-                        continuation.resume(throwing: error)
-                    }
-                }
-
-                provider.loadInPlaceFileRepresentation(
-                    forTypeIdentifier: identifier
-                ) { url, _, _ in
-                    if let url {
-                        processFile(url)
-                    } else {
-                        provider.loadFileRepresentation(
-                            forTypeIdentifier: identifier
-                        ) { url, error in
-                            guard let url else {
-                                continuation.resume(throwing:
-                                    error ?? WebDAVArchiveError.sourceUnavailable)
-                                return
-                            }
-                            processFile(url)
-                        }
-                    }
+                    let hash = try ArchiveSourceFingerprint.sha256(
+                        of: coordinated, expectedBytes: Int64(size)
+                    )
+                    return Fingerprint(bytes: Int64(size), sha256: hash)
                 }
             }
         }
