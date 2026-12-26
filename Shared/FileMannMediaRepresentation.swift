@@ -260,13 +260,15 @@ enum FileMannMediaRepresentation {
         _ provider: NSItemProvider,
         selectionIndex: Int,
         inbox: URL,
+        batchID: UUID? = nil,
         originalFilenameHint: String? = nil
     ) async throws -> URL {
         let name = originalFilenameHint ?? provider.suggestedName
         return try await withProviderFile(provider) { url, identifier in
             try FileMannShareFileNaming.stageForQueue(
                 sourceURL: url, suggestedName: name,
-                typeIdentifier: identifier, selectionIndex: selectionIndex, in: inbox
+                typeIdentifier: identifier, selectionIndex: selectionIndex,
+                batchID: batchID, in: inbox
             )
         }
     }

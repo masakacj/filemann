@@ -1,5 +1,22 @@
 import Foundation
 
+/// The extension knows only the providers delivered by iOS. Record this
+/// denominator before the first load, even if iOS stops the extension early.
+struct ShareBatch: Codable, Equatable {
+    let id: UUID
+    let received: Int
+
+    static func recordURL(in inbox: URL) -> URL {
+        inbox.appendingPathComponent(".filemann-last-share.json")
+    }
+
+    static func begin(received: Int, in inbox: URL) throws -> ShareBatch {
+        let batch = ShareBatch(id: UUID(), received: received)
+        try JSONEncoder().encode(batch).write(to: recordURL(in: inbox), options: .atomic)
+        return batch
+    }
+}
+
 /// Resolves the same sandbox container in the main app and Share Extension.
 ///
 /// Sideloaded / self-signed provisioning profiles may have a different App

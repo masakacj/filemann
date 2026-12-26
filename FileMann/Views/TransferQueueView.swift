@@ -180,6 +180,13 @@ struct TransferQueueView: View {
                     }
                 }
 
+                if let summary = model.shareInboxSummary {
+                    Section("系统分享") {
+                        Text(summary).font(.callout)
+                        Button("重新检查分享暂存区") { model.importShareInbox() }
+                    }
+                }
+
                 Section("任务列表（\(model.tasks.count)）") {
                     if model.unresolvedShareNamesCount > 0 {
                         VStack(alignment: .leading, spacing: 6) {
@@ -317,6 +324,8 @@ struct TransferQueueView: View {
                 }
             }
             .navigationTitle("传输队列")
+            .onAppear { model.importShareInbox() }
+            .refreshable { model.importShareInbox() }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
@@ -367,7 +376,7 @@ struct TransferQueueView: View {
                     model.importShareInbox()
                     let detail = errors.prefix(2).joined(separator: "\n")
                     model.statusMessage =
-                        "原格式相册导入：成功 \(imported) 项，" +
+                        "原格式相册导入：已暂存 \(imported) 项，" +
                         "失败 \(failed) 项。" +
                         (detail.isEmpty ? "" : "\n" + detail)
                     isShowingOriginalPicker = false

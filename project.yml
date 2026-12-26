@@ -34,7 +34,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.masakacj.filemann
         CODE_SIGN_ENTITLEMENTS: FileMann/FileMann.entitlements
-        MARKETING_VERSION: 1.3.0
+        MARKETING_VERSION: 1.3.1
         CURRENT_PROJECT_VERSION: 1
         SWIFT_VERSION: 5.0
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -97,7 +97,7 @@ targets:
       path: FileMannShare/Info.plist
       properties:
         CFBundleDisplayName: "传送到 FileMann"
-        CFBundleShortVersionString: "1.3.0"
+        CFBundleShortVersionString: "1.3.1"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services

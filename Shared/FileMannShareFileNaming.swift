@@ -130,6 +130,9 @@ enum FileMannShareFileNaming {
         let needsFilenameDecision: Bool
         // Optional to keep sidecars from earlier versions readable.
         let inferredExtension: Bool?
+        var batchID: UUID? = nil
+        var byteCount: Int64? = nil
+        var originalName: String? = nil
     }
 
     /// iOS Photos sometimes passes `IMG_0123` with no extension despite
@@ -309,6 +312,7 @@ enum FileMannShareFileNaming {
         suggestedName: String?,
         typeIdentifier: String,
         selectionIndex: Int,
+        batchID: UUID? = nil,
         in inbox: URL
     ) throws -> URL {
         return try FileMannMediaRepresentation.coordinatedRead(at: sourceURL) { coordinated in
@@ -328,23 +332,15 @@ enum FileMannShareFileNaming {
             let filename = resolved?.value ?? temporaryPlaceholder(
                 for: typeIdentifier, actualFormat: signature
             )
-            let staged = try copyCoordinatedFile(
-                sourceURL: coordinated, filename: filename, in: inbox
-            )
-            do {
-                let metadata = StagedMetadata(
+            return try copyCoordinatedFile(
+                sourceURL: coordinated, filename: filename, in: inbox,
+                metadata: StagedMetadata(
                     selectionIndex: selectionIndex,
                     needsFilenameDecision: resolved == nil,
-                    inferredExtension: resolved?.inferredExtension
+                    inferredExtension: resolved?.inferredExtension,
+                    batchID: batchID
                 )
-                try JSONEncoder().encode(metadata).write(
-                    to: metadataURL(for: staged), options: .atomic
-                )
-                return staged
-            } catch {
-                try? discardStagedFile(staged)
-                throw error
-            }
+            )
         }
     }
 
@@ -402,23 +398,48 @@ enum FileMannShareFileNaming {
         }
     }
 
-    /// The caller already holds NSFileCoordinator read access. Do not
-    /// nest a second coordinator, and do not re-resolve the filename.
+    /// Publish the visible media file last. A scan racing with a copy can
+    /// never bookmark a partial file or see a new file without its sidecar.
     private static func copyCoordinatedFile(
-        sourceURL: URL, filename: String, in inbox: URL
+        sourceURL: URL, filename: String, in inbox: URL,
+        metadata: StagedMetadata? = nil
     ) throws -> URL {
-        let destination = inbox.appendingPathComponent(
-            UUID().uuidString.lowercased() + "__" + filename
-        )
+        let info = try sourceURL.resourceValues(forKeys: [
+            .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey
+        ])
+        guard info.isRegularFile == true, info.isSymbolicLink != true,
+              let size = info.fileSize, size > 0 else {
+            throw FileMannMediaRepresentation.RepresentationError.missingMedia
+        }
+        let id = UUID().uuidString.lowercased()
+        let pending = inbox.appendingPathComponent("." + id + ".partial")
+        var destination = inbox.appendingPathComponent(id + "__" + filename)
+        var sidecar = metadata
+        if sidecar != nil, metadataURL(for: destination).lastPathComponent.utf8.count > 255 {
+            // Only the private staging path may be shortened.
+            sidecar?.originalName = filename
+            destination = inbox.appendingPathComponent(id + "__media")
+                .appendingPathExtension((filename as NSString).pathExtension)
+        }
+        let files = FileManager.default
         do {
-            do {
-                try FileManager.default.linkItem(at: sourceURL, to: destination)
-            } catch {
-                try FileManager.default.copyItem(at: sourceURL, to: destination)
+            // A provider may rewrite its temporary file for the next item.
+            // A hard link would change every earlier selection as well.
+            try files.copyItem(at: sourceURL, to: pending)
+            guard try pending.resourceValues(forKeys: [.fileSizeKey]).fileSize == size else {
+                throw FileMannMediaRepresentation.RepresentationError.missingMedia
             }
+            if var sidecar {
+                sidecar.byteCount = Int64(size)
+                try JSONEncoder().encode(sidecar).write(
+                    to: metadataURL(for: destination), options: .atomic
+                )
+            }
+            try files.moveItem(at: pending, to: destination)
             return destination
         } catch {
-            try? FileManager.default.removeItem(at: destination)
+            try? files.removeItem(at: pending)
+            try? files.removeItem(at: metadataURL(for: destination))
             throw error
         }
     }
