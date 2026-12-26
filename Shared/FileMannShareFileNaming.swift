@@ -130,6 +130,9 @@ enum FileMannShareFileNaming {
         let needsFilenameDecision: Bool
         // Optional to keep sidecars from earlier versions readable.
         let inferredExtension: Bool?
+        var batchID: UUID? = nil
+        var byteCount: Int64? = nil
+        var originalName: String? = nil
     }
 
     /// iOS Photos sometimes passes `IMG_0123` with no extension despite
@@ -309,65 +312,35 @@ enum FileMannShareFileNaming {
         suggestedName: String?,
         typeIdentifier: String,
         selectionIndex: Int,
+        batchID: UUID? = nil,
         in inbox: URL
     ) throws -> URL {
-        // The provider's source may be a security-scoped URL. The signature
-        // probe and the copy must happen while this scope is open.
-        let scoped = sourceURL.startAccessingSecurityScopedResource()
-        defer {
-            if scoped {
-                sourceURL.stopAccessingSecurityScopedResource()
-            }
-        }
-
-        // Never label transcoded JPEG bytes as a HEIC original. The share
-        // host controls which representations it vends; the extension
-        // cannot reverse a JPEG conversion by renaming the file.
-        let signature = try FileMannMediaRepresentation
-            .verifyOriginalRepresentation(
-                at: sourceURL,
+        return try FileMannMediaRepresentation.coordinatedRead(at: sourceURL) { coordinated in
+            // Signature detection, metadata inspection and staging share
+            // the provider's single coordinated read window.
+            let signature = try FileMannMediaRepresentation.verifyOriginalRepresentation(
+                at: coordinated, typeIdentifier: typeIdentifier,
+                suggestedName: suggestedName ?? sourceURL.lastPathComponent
+            )
+            let resolved = resolveStagedName(
+                suggestedName: suggestedName,
+                sourceFilename: sourceURL.lastPathComponent,
                 typeIdentifier: typeIdentifier,
-                suggestedName: suggestedName
+                signature: signature,
+                embeddedFilename: embeddedDocumentFilename(at: coordinated, signature: signature)
             )
-        // For many iOS Photos shares suggestedName is nil, extensionless
-        // or "shared-media.mp4" even though Photos stores an original name.
-        // Try exact provided names, ImageIO DocumentName and finally a
-        // proven basename + actual format; never guess from selection order.
-        let resolved = resolveStagedName(
-            suggestedName: suggestedName,
-            sourceFilename: sourceURL.lastPathComponent,
-            typeIdentifier: typeIdentifier,
-            signature: signature,
-            embeddedFilename: embeddedDocumentFilename(
-                at: sourceURL, signature: signature
+            let filename = resolved?.value ?? temporaryPlaceholder(
+                for: typeIdentifier, actualFormat: signature
             )
-        )
-        let filename = resolved?.value ?? temporaryPlaceholder(
-            for: typeIdentifier, actualFormat: signature
-        )
-        let unresolved = resolved == nil
-
-        let staged = try stage(
-            sourceURL: sourceURL,
-            suggestedName: filename,
-            typeIdentifier: typeIdentifier,
-            in: inbox
-        )
-        do {
-            let metadata = StagedMetadata(
-                selectionIndex: selectionIndex,
-                needsFilenameDecision: unresolved,
-                inferredExtension: resolved?.inferredExtension
+            return try copyCoordinatedFile(
+                sourceURL: coordinated, filename: filename, in: inbox,
+                metadata: StagedMetadata(
+                    selectionIndex: selectionIndex,
+                    needsFilenameDecision: resolved == nil,
+                    inferredExtension: resolved?.inferredExtension,
+                    batchID: batchID
+                )
             )
-            try JSONEncoder().encode(metadata).write(
-                to: metadataURL(for: staged),
-                options: .atomic
-            )
-            return staged
-        } catch {
-            try? FileManager.default.removeItem(at: staged)
-            try? FileManager.default.removeItem(at: metadataURL(for: staged))
-            throw error
         }
     }
 
@@ -420,41 +393,54 @@ enum FileMannShareFileNaming {
             sourceFilename: sourceURL.lastPathComponent,
             typeIdentifier: typeIdentifier
         )
-        let destination = inbox.appendingPathComponent(
-            UUID().uuidString.lowercased() + "__" + filename
-        )
+        return try FileMannMediaRepresentation.coordinatedRead(at: sourceURL) { coordinated in
+            try copyCoordinatedFile(sourceURL: coordinated, filename: filename, in: inbox)
+        }
+    }
 
-        let scoped = sourceURL.startAccessingSecurityScopedResource()
-        defer {
-            if scoped {
-                sourceURL.stopAccessingSecurityScopedResource()
+    /// Publish the visible media file last. A scan racing with a copy can
+    /// never bookmark a partial file or see a new file without its sidecar.
+    private static func copyCoordinatedFile(
+        sourceURL: URL, filename: String, in inbox: URL,
+        metadata: StagedMetadata? = nil
+    ) throws -> URL {
+        let info = try sourceURL.resourceValues(forKeys: [
+            .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey
+        ])
+        guard info.isRegularFile == true, info.isSymbolicLink != true,
+              let size = info.fileSize, size > 0 else {
+            throw FileMannMediaRepresentation.RepresentationError.missingMedia
+        }
+        let id = UUID().uuidString.lowercased()
+        let pending = inbox.appendingPathComponent("." + id + ".partial")
+        var destination = inbox.appendingPathComponent(id + "__" + filename)
+        var sidecar = metadata
+        if sidecar != nil, metadataURL(for: destination).lastPathComponent.utf8.count > 255 {
+            // Only the private staging path may be shortened.
+            sidecar?.originalName = filename
+            destination = inbox.appendingPathComponent(id + "__media")
+                .appendingPathExtension((filename as NSString).pathExtension)
+        }
+        let files = FileManager.default
+        do {
+            // A provider may rewrite its temporary file for the next item.
+            // A hard link would change every earlier selection as well.
+            try files.copyItem(at: sourceURL, to: pending)
+            guard try pending.resourceValues(forKeys: [.fileSizeKey]).fileSize == size else {
+                throw FileMannMediaRepresentation.RepresentationError.missingMedia
             }
-        }
-        var coordinationError: NSError?
-        var transferError: Error?
-        NSFileCoordinator(filePresenter: nil).coordinate(
-            readingItemAt: sourceURL,
-            options: [],
-            error: &coordinationError
-        ) { coordinated in
-            do {
-                do {
-                    try FileManager.default.linkItem(
-                        at: coordinated, to: destination
-                    )
-                } catch {
-                    try FileManager.default.copyItem(
-                        at: coordinated, to: destination
-                    )
-                }
-            } catch {
-                transferError = error
+            if var sidecar {
+                sidecar.byteCount = Int64(size)
+                try JSONEncoder().encode(sidecar).write(
+                    to: metadataURL(for: destination), options: .atomic
+                )
             }
+            try files.moveItem(at: pending, to: destination)
+            return destination
+        } catch {
+            try? files.removeItem(at: pending)
+            try? files.removeItem(at: metadataURL(for: destination))
+            throw error
         }
-        if let issue = transferError ?? coordinationError {
-            try? FileManager.default.removeItem(at: destination)
-            throw issue
-        }
-        return destination
     }
 }

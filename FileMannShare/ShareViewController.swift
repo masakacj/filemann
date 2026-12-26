@@ -3,8 +3,7 @@ import UniformTypeIdentifiers
 
 /// Native Photos / Files share-sheet receiver.
 /// Uses one App Group staging location, never the FileMann private library.
-/// When the provider gives a same-volume temporary file, a hard link avoids
-/// copying its bytes; otherwise one temporary staging copy is unavoidable.
+/// Each item is staged independently before the provider callback ends.
 final class ShareViewController: UIViewController {
     private let info = UILabel()
     private let progress = UIActivityIndicatorView(style: .medium)
@@ -13,6 +12,8 @@ final class ShareViewController: UIViewController {
     private var isSubmitting = false
     private let batchProgress = UIProgressView(progressViewStyle: .default)
     private var partialImport: ShareImportSummary?
+    private lazy var providers = sharedProviders()
+    private var importTask: Task<Void, Never>?
 
     private struct ShareImportSummary {
         var received: Int
@@ -22,6 +23,7 @@ final class ShareViewController: UIViewController {
         var unsupported = 0
         var failed = 0
         var firstErrors: [String] = []
+        var missing: [Int] = []
 
         var hasIssues: Bool { unsupported > 0 || failed > 0 }
     }
@@ -54,7 +56,7 @@ final class ShareViewController: UIViewController {
         view.backgroundColor = .systemBackground
         preferredContentSize = CGSize(
             width: 360,
-            height: sharedProviders().count > 25 ? 340 : 260
+            height: providers.count > 25 ? 340 : 260
         )
 
         let title = UILabel()
@@ -64,9 +66,9 @@ final class ShareViewController: UIViewController {
         info.numberOfLines = 0
         info.font = .preferredFont(forTextStyle: .subheadline)
         info.textColor = .secondaryLabel
-        let count = sharedProviders().count
+        let count = providers.count
         info.text = count > 0
-            ? "本次接收 \(count) 项照片或视频。逐项保存到持久化队列；iOS 可能为分享创建临时副本，NAS 验证后会清理暂存。"
+            ? "iOS 已交付 \(count) 项，请核对选择数量。逐项暂存后，打开 FileMann 的「传输」页查看入队结果。"
             : "将照片和视频加入 FileMann 持久化队列；传输时不会主动删除相册原件。"
         batchProgress.isHidden = true
         batchProgress.progress = 0
@@ -97,6 +99,7 @@ final class ShareViewController: UIViewController {
     }
 
     @objc private func cancelImport() {
+        importTask?.cancel()
         extensionContext?.cancelRequest(
             withError: NSError(
                 domain: "FileMannShare", code: NSUserCancelledError
@@ -118,14 +121,20 @@ final class ShareViewController: UIViewController {
 
         isSubmitting = true
         action.isEnabled = false
+        cancel.setTitle("停止", for: .normal)
+        isModalInPresentation = true
         progress.startAnimating()
         batchProgress.isHidden = false
         batchProgress.progress = 0
 
-        Task { @MainActor in
+        importTask = Task { @MainActor in
+            defer { importTask = nil }
             do {
                 let summary = try await importAttachments()
+                guard !Task.isCancelled else { return }
                 progress.stopAnimating()
+                cancel.setTitle("取消", for: .normal)
+                isModalInPresentation = false
                 batchProgress.progress = 1
 
                 guard summary.imported > 0 else {
@@ -144,12 +153,13 @@ final class ShareViewController: UIViewController {
                     // available to FileMann after this extension exits.
                     partialImport = summary
                     preferredContentSize = CGSize(width: 360, height: 360)
-                    let detail = summary.firstErrors.prefix(2)
-                        .joined(separator: "\n")
+                    let indices = summary.missing.prefix(12).map(String.init).joined(separator: "、")
+                    let detail = String((summary.firstErrors.first ?? "").prefix(65))
                     info.text =
                         "已暂存 \(summary.imported)/\(summary.received) 项；" +
                         "其中 \(summary.awaitingNames) 项待确认文件名；" +
                         "失败 \(summary.failed) 项、不支持 \(summary.unsupported) 项。" +
+                        "\n未暂存序号：\(indices)" + (summary.missing.count > 12 ? "…" : "") +
                         (summary.jpegOnly > 0
                             ? "\n另有 \(summary.jpegOnly) 项仅提供 JPEG。" : "") +
                         (detail.isEmpty ? "" : "\n" + detail) +
@@ -165,7 +175,7 @@ final class ShareViewController: UIViewController {
                     return
                 }
 
-                info.text = "已加入 \(summary.imported) 项到持久化队列，" +
+                info.text = "已暂存 \(summary.imported)/\(summary.received) 项，" +
                     "其中 \(summary.awaitingNames) 项待确认文件名。" +
                     (summary.jpegOnly > 0
                         ? "\n有 \(summary.jpegOnly) 项仅提供 JPEG；" +
@@ -176,10 +186,13 @@ final class ShareViewController: UIViewController {
                     returningItems: [], completionHandler: nil
                 )
             } catch {
+                guard !Task.isCancelled else { return }
                 progress.stopAnimating()
                 batchProgress.isHidden = true
                 info.text = "未能完成导入：\(error.localizedDescription)"
                 action.isEnabled = true
+                cancel.setTitle("取消", for: .normal)
+                isModalInPresentation = false
                 isSubmitting = false
             }
         }
@@ -187,14 +200,11 @@ final class ShareViewController: UIViewController {
 
     private enum ShareError: LocalizedError {
         case allFailed(String)
-        case providerFailed
 
         var errorDescription: String? {
             switch self {
             case .allFailed(let message):
                 return message
-            case .providerFailed:
-                return "分享来源没有返回可读取的媒体文件"
             }
         }
     }
@@ -205,7 +215,7 @@ final class ShareViewController: UIViewController {
         // A suspended/killed extension cannot guarantee completion, but
         // everything it has already staged can be imported by the main app.
         let inbox = try FileMannShareGroup.incomingDirectory()
-        let providers = sharedProviders()
+        let batch = try ShareBatch.begin(received: providers.count, in: inbox)
         var summary = ShareImportSummary(received: providers.count)
 
         for (index, incoming) in providers.enumerated() {
@@ -226,6 +236,7 @@ final class ShareViewController: UIViewController {
                     from: provider.registeredTypeIdentifiers
                 ) else {
                 summary.unsupported += 1
+                summary.missing.append(processed)
                 continue
             }
 
@@ -241,6 +252,7 @@ final class ShareViewController: UIViewController {
                     provider,
                     selectionIndex: processed,
                     inbox: inbox,
+                    batchID: batch.id,
                     originalFilenameHint: incoming.filenameHint
                 )
                 summary.imported += 1
@@ -251,6 +263,7 @@ final class ShareViewController: UIViewController {
                 }
             } catch {
                 summary.failed += 1
+                summary.missing.append(processed)
                 if summary.firstErrors.count < 3 {
                     summary.firstErrors.append(
                         "第 \(processed) 项：\(error.localizedDescription)"

@@ -56,15 +56,16 @@ struct FileMannApp: App {
                 .preferredColorScheme(.dark)
                 .onAppear {
                     _ = try? FileMannShared.inboxDirectory()
-                    viewModel.importShareInbox()
+                    viewModel.startShareInbox()
                     viewModel.resumeOnForegroundIfNeeded()
                 }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
-                        viewModel.importShareInbox()
+                        viewModel.startShareInbox()
                         viewModel.resumeOnForegroundIfNeeded()
                         Task { await updater.checkAutomatically() }
                     } else if phase == .background {
+                        viewModel.stopShareInbox()
                         ArchiveBackgroundTaskScheduler.scheduleIfNeeded()
                     }
                 }

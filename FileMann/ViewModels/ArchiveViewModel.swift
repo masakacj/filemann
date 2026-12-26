@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import UIKit
 
 @MainActor
@@ -20,6 +21,7 @@ final class ArchiveViewModel: ObservableObject {
     @Published var isShowingDuplicateReview = false
     @Published var isRecoveringShareFilenames = false
     @Published var statusMessage: String?
+    @Published private(set) var shareInboxSummary: String?
     @Published var connectionTestMessage: String?
     @Published var bytesPerSecond: Double = 0
     @Published var activeWebDAVEndpoint: String?
@@ -136,6 +138,8 @@ final class ArchiveViewModel: ObservableObject {
     }
 
     deinit {
+        shareWatch?.cancel()
+        shareRescan?.cancel()
         for observer in notificationObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -174,91 +178,58 @@ final class ArchiveViewModel: ObservableObject {
         tasks.filter { $0.needsShareFilenameDecision }.count
     }
 
-    /// Imports shared-file references into the persistent queue without
-    /// copying their bytes into FileMann's private media library.
-    func importShareInbox() {
-        guard let inbox = try? FileMannShareGroup.incomingDirectory(
-            createIfMissing: false
-        ) else { return }
-        guard let urls = try? FileManager.default.contentsOfDirectory(
-            at: inbox,
-            includingPropertiesForKeys: [
-                .isRegularFileKey, .fileSizeKey, .contentModificationDateKey
-            ],
-            options: [.skipsHiddenFiles]
-        ) else { return }
+    // Files may arrive after a foreground scan, even while the queue is open.
+    // A directory event is only a wake-up: every scan reconciles durable IDs.
+    private var shareWatch: DispatchSourceFileSystemObject?
+    private var shareRescan: Task<Void, Never>?
 
-        var added = 0
-        for url in urls {
-            do {
-                guard FileMannShared.isSupportedMediaFile(url) else {
-                    continue
-                }
-                let values = try url.resourceValues(
-                    forKeys: [
-                        .isRegularFileKey, .fileSizeKey,
-                        .contentModificationDateKey
-                    ]
+    func startShareInbox() {
+        if shareWatch == nil, let inbox = try? FileMannShareGroup.incomingDirectory() {
+            let fd = open(inbox.path, O_EVTONLY)
+            if fd >= 0 {
+                let source = DispatchSource.makeFileSystemObjectSource(
+                    fileDescriptor: fd, eventMask: .write, queue: .main
                 )
-                guard values.isRegularFile == true,
-                      let bytes = values.fileSize, bytes > 0 else {
-                    continue
+                source.setCancelHandler { close(fd) }
+                source.setEventHandler { [weak self] in
+                    guard let self, self.shareRescan == nil else { return }
+                    self.shareRescan = Task { @MainActor [weak self] in
+                        do { try await Task.sleep(nanoseconds: 500_000_000) }
+                        catch { return }
+                        self?.shareRescan = nil
+                        self?.importShareInbox()
+                    }
                 }
-
-                // The share extension reuses the same staged file across
-                // launches until a verified upload deletes it.
-                let fileKey = url.lastPathComponent
-                if tasks.contains(where: {
-                    $0.isShareStaging == true &&
-                    $0.sourceRelativePath == fileKey
-                }) {
-                    continue
-                }
-
-                let parts = fileKey.components(separatedBy: "__")
-                let displayName = parts.count > 1
-                    ? parts.dropFirst().joined(separator: "__")
-                    : fileKey
-                let metadata = FileMannShareFileNaming.readMetadata(for: url)
-                let requiresNaming = metadata?.needsFilenameDecision ??
-                    FileMannShareFileNaming.isGeneratedPlaceholderName(
-                        displayName
-                    )
-                let bookmark = try url.bookmarkData(
-                    options: .minimalBookmark,
-                    includingResourceValuesForKeys: nil,
-                    relativeTo: nil
-                )
-                var task = ArchiveTask(
-                    bookmark: bookmark,
-                    displayName: displayName,
-                    remoteFileName: uniqueRemoteName(for: displayName),
-                    sourceRelativePath: fileKey,
-                    fileSize: Int64(bytes),
-                    sourceModifiedAt: values.contentModificationDate
-                )
-                task.isShareStaging = true
-                task.shareSelectionIndex = metadata?.selectionIndex
-                task.shareFilenameDecision = requiresNaming
-                    ? .pending
-                    : (metadata?.inferredExtension == true
-                        ? .inferred : .original)
-                tasks.append(task)
-                added += 1
-            } catch {
-                // Keep unreadable files in staging for later retry.
-                continue
+                shareWatch = source
+                source.resume()
             }
         }
+        importShareInbox()
+    }
 
-        guard added > 0 else { return }
-        invalidateVerification()
-        persistTasks()
-        let unnamed = tasks.filter { $0.needsShareFilenameDecision }.count
-        statusMessage = "已从相册分享导入 \(added) 项；" +
-            (unnamed > 0
-                ? "\(unnamed) 项尚未确认文件名，请按相册序号和预览选择名称"
-                : "已加入持久化队列")
+    func stopShareInbox() {
+        shareWatch?.cancel()
+        shareWatch = nil
+        shareRescan?.cancel()
+        shareRescan = nil
+    }
+
+    func importShareInbox() {
+        do {
+            let inbox = try FileMannShareGroup.incomingDirectory()
+            let result = try ShareInbox.ingest(
+                from: inbox, existing: tasks, persist: TaskStore.commitTasks
+            )
+            shareInboxSummary = result.summary
+            guard !result.added.isEmpty else { return }
+            tasks.append(contentsOf: result.added)
+            invalidateVerification()
+            let unnamed = result.added.filter(\.needsShareFilenameDecision).count
+            statusMessage = "已从分享暂存区加入 \(result.added.count) 项" +
+                (unnamed > 0 ? "，其中 \(unnamed) 项待确认文件名" : "")
+        } catch {
+            shareInboxSummary = "分享队列未能完成读取或保存。请重试。\n\(error.localizedDescription)"
+        }
     }
 
     func addDocuments(_ urls: [URL]) {
@@ -948,6 +919,7 @@ final class ArchiveViewModel: ObservableObject {
     /// owned by FileMann's disposable App Group Incoming-Share directory
     /// are purged, so importing will not re-add cleared entries on launch.
     func clearAllTasks() {
+        shareInboxSummary = nil
         TaskStore.setShouldResumeArchive(false)
         ArchiveBackgroundTaskScheduler.scheduleIfNeeded()
         queueGeneration += 1
@@ -2232,16 +2204,8 @@ final class ArchiveViewModel: ObservableObject {
     }
 
     private func uniqueRemoteName(for original: String) -> String {
-        let existing = Set(tasks.map { $0.remoteFileName.lowercased() })
-        guard existing.contains(original.lowercased()) else { return original }
-        var counter = 2
-        while true {
-            let candidate = FileMannShareFileNaming.addingDuplicateSuffix(
-                to: original, number: counter
-            )
-            if !existing.contains(candidate.lowercased()) { return candidate }
-            counter += 1
-        }
+        var existing = Set(tasks.map { $0.remoteFileName.lowercased() })
+        return ShareInbox.reserveName(original, in: &existing)
     }
 
     private func makeReachableWebDAVService(

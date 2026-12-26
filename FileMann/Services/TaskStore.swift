@@ -40,10 +40,19 @@ enum TaskStore {
     }
 
     static func saveTasks(_ tasks: [ArchiveTask]) {
-        guard let data = try? JSONEncoder().encode(tasks) else { return }
-        if let url = try? queueFileURL() {
-            try? data.write(to: url, options: .atomic)
+        do { try commitTasks(tasks) }
+        catch {
+            if let data = try? JSONEncoder().encode(tasks) {
+                UserDefaults.standard.set(data, forKey: tasksKey)
+            }
         }
+    }
+
+    /// Share imports may only be acknowledged after the primary queue is
+    /// durable. Keep the existing preferences backup for older clients.
+    static func commitTasks(_ tasks: [ArchiveTask]) throws {
+        let data = try JSONEncoder().encode(tasks)
+        try data.write(to: queueFileURL(), options: .atomic)
         UserDefaults.standard.set(data, forKey: tasksKey)
     }
 

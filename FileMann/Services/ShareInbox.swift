@@ -1,0 +1,125 @@
+import Foundation
+
+/// One scan is one queue transaction. The staging key, not the Photos
+/// filename, content or selection number, identifies an existing import.
+enum ShareInbox {
+    struct Result {
+        var added: [ArchiveTask] = []
+        var unreadable = 0
+        var received = 0
+        var missing: [Int] = []
+
+        var summary: String? {
+            var lines: [String] = []
+            if received > 0 {
+                lines.append("最近一次系统分享：iOS 交付 \(received) 项，当前队列中有 \(received - missing.count) 项。")
+            }
+            if !missing.isEmpty {
+                let indices = missing.prefix(20).map(String.init).joined(separator: "、")
+                lines.append("队列外序号：\(indices)\(missing.count > 20 ? "…" : "")。已清理的任务不计入当前队列。")
+            }
+            if unreadable > 0 {
+                lines.append("有 \(unreadable) 个暂存文件暂时无法入队，已保留，可重试。")
+            }
+            return lines.isEmpty ? nil : lines.joined(separator: "\n")
+        }
+    }
+
+    static func ingest(
+        from inbox: URL,
+        existing: [ArchiveTask],
+        persist: ([ArchiveTask]) throws -> Void
+    ) throws -> Result {
+        let fm = FileManager.default
+        let receipt = ShareBatch.recordURL(in: inbox)
+        let batch = try? JSONDecoder().decode(ShareBatch.self, from: Data(contentsOf: receipt))
+        let keys: Set<URLResourceKey> = [
+            .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey
+        ]
+        let files = try fm.contentsOfDirectory(
+            at: inbox, includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles
+        )
+        let imported = Set(existing.compactMap { $0.isShareStaging == true ? $0.sourceRelativePath : nil })
+        var names = Set(existing.map { $0.remoteFileName.lowercased() })
+        var result = Result()
+        var candidates: [(URL, FileMannShareFileNaming.StagedMetadata?)] = []
+        for url in files {
+            let key = url.lastPathComponent
+            guard !imported.contains(key), !key.hasSuffix(".filemann-share.json") else { continue }
+            let metadata = FileMannShareFileNaming.readMetadata(for: url)
+            // Older entries have no sidecar. A damaged sidecar must not
+            // silently turn an unresolved name into an approved original.
+            if metadata == nil {
+                guard !fm.fileExists(atPath: FileMannShareFileNaming.metadataURL(for: url).path),
+                      FileMannShared.isSupportedMediaFile(url) else {
+                    result.unreadable += 1
+                    continue
+                }
+            }
+            candidates.append((url, metadata))
+        }
+        candidates.sort {
+            let a = $0.1?.selectionIndex ?? Int.max, b = $1.1?.selectionIndex ?? Int.max
+            return a == b ? $0.0.lastPathComponent < $1.0.lastPathComponent : a < b
+        }
+        for (url, metadata) in candidates {
+            do {
+                let values = try url.resourceValues(forKeys: keys)
+                guard values.isRegularFile == true, values.isSymbolicLink != true,
+                      let bytes = values.fileSize, bytes > 0,
+                      metadata?.byteCount == nil || metadata?.byteCount == Int64(bytes) else {
+                    result.unreadable += 1
+                    continue
+                }
+                let key = url.lastPathComponent
+                let name = metadata?.originalName ?? key.range(of: "__").map {
+                    String(key[$0.upperBound...])
+                } ?? key
+                guard !name.isEmpty, name != ".", name != "..",
+                      !name.contains("/"), !name.contains("\\"), !name.contains("\0") else {
+                    result.unreadable += 1
+                    continue
+                }
+                let bookmark = try url.bookmarkData(
+                    options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil
+                )
+                let remote = reserveName(name, in: &names)
+                var task = ArchiveTask(
+                    bookmark: bookmark, displayName: name, remoteFileName: remote,
+                    sourceRelativePath: key, fileSize: Int64(bytes),
+                    sourceModifiedAt: values.contentModificationDate
+                )
+                task.isShareStaging = true
+                task.shareBatchID = metadata?.batchID
+                task.shareSelectionIndex = metadata?.selectionIndex
+                let pending = metadata?.needsFilenameDecision ??
+                    FileMannShareFileNaming.isGeneratedPlaceholderName(name)
+                task.shareFilenameDecision = pending ? .pending :
+                    (metadata?.inferredExtension == true ? .inferred : .original)
+                result.added.append(task)
+            } catch {
+                result.unreadable += 1
+            }
+        }
+        let queue = existing + result.added
+        if !result.added.isEmpty { try persist(queue) }
+        if let batch, (1...1024).contains(batch.received) {
+            let delivered = Set(queue.compactMap {
+                $0.shareBatchID == batch.id ? $0.shareSelectionIndex : nil
+            })
+            result.received = batch.received
+            result.missing = (1...batch.received).filter { !delivered.contains($0) }
+        }
+        return result
+    }
+
+    static func reserveName(_ original: String, in names: inout Set<String>) -> String {
+        var candidate = original
+        var number = 1
+        while !names.insert(candidate.lowercased()).inserted {
+            number += 1
+            candidate = FileMannShareFileNaming.addingDuplicateSuffix(to: original, number: number)
+        }
+        return candidate
+    }
+}

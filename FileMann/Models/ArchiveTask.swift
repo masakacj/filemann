@@ -48,6 +48,7 @@ struct ArchiveTask: Identifiable, Codable, Equatable {
     /// Disposable App Group share staging; never a Photos library original.
     var isShareStaging: Bool?
     var shareSelectionIndex: Int?
+    var shareBatchID: UUID?
     var shareFilenameDecision: ShareFilenameDecision?
 
     var needsShareFilenameDecision: Bool {
