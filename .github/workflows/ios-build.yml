@@ -32,7 +32,7 @@ env:
 jobs:
   build-test-release:
     name: Test, build and publish unsigned IPA
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 45
 
     steps:
@@ -83,7 +83,7 @@ jobs:
           xcodebuild             -resolvePackageDependencies             -project FileMann.xcodeproj             -scheme FileMann
 
       - name: Boot iOS simulator
-        timeout-minutes: 6
+        timeout-minutes: 12
         run: |
           set -euo pipefail
           set -o pipefail
