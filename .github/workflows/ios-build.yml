@@ -21,7 +21,9 @@ permissions:
   actions: read
 
 concurrency:
-  group: filemann-ios-${{ github.ref }}
+  # Independent manual test revisions must not cancel a running baseline.
+  # Keep main signing and publication serialized across all triggers.
+  group: filemann-ios-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' && github.sha || '' }}
   cancel-in-progress: true
 
 env:
@@ -30,7 +32,7 @@ env:
 jobs:
   build-test-release:
     name: Test, build and publish unsigned IPA
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 45
 
     steps:
@@ -80,7 +82,8 @@ jobs:
           set -euo pipefail
           xcodebuild             -resolvePackageDependencies             -project FileMann.xcodeproj             -scheme FileMann
 
-      - name: Run unit, UI and WebDAV integration tests
+      - name: Boot iOS simulator
+        timeout-minutes: 6
         run: |
           set -euo pipefail
           set -o pipefail
@@ -98,14 +101,19 @@ jobs:
                       choices.append((runtime, d["name"], d["udid"]))
           if not choices:
               raise SystemExit("No available iPhone simulator")
-          choices.sort(reverse=True)
+          # Prefer the iOS 18.5 runtime for Xcode 16.4 when available.
+          choices.sort(key=lambda item: (item[0].endswith("iOS-18-5"), item), reverse=True)
           print(choices[0][2])
           ')"
 
           echo "Using simulator: $SIM_UDID"
           xcrun simctl boot "$SIM_UDID" || true
           xcrun simctl bootstatus "$SIM_UDID" -b
+          echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
 
+      - name: Run unit, UI and WebDAV integration tests
+        run: |
+          set -euo pipefail
           # A private CI CA is added to the simulator trust store.
           # No app-side TLS trust bypass is used, and no persistent CA is kept.
           printf '%s\n' \

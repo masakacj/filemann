@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import UniformTypeIdentifiers
 import XCTest
 @testable import FileMann
@@ -35,6 +36,46 @@ final class ShareInboxDeliveryTests: XCTestCase {
         for (offset, url) in staged.enumerated() {
             XCTAssertEqual(try Data(contentsOf: url), Data([UInt8(offset + 1)]))
         }
+    }
+
+    @MainActor
+    func testTenJPEGProvidersReachQueueWithOriginalBytes() async throws {
+        let batch = try ShareBatch.begin(received: 10, in: inbox)
+        let source = root.appendingPathComponent("IMG_1234.JPG")
+        let rect = CGRect(x: 0, y: 0, width: 16, height: 16)
+        let renderer = UIGraphicsImageRenderer(size: rect.size)
+        var originals = [Data]()
+        for index in 1...10 {
+            let bytes = renderer.jpegData(withCompressionQuality: 1) { context in
+                UIColor(white: CGFloat(index) / 10, alpha: 1).setFill()
+                context.fill(rect)
+            }
+            originals.append(bytes)
+            try bytes.write(to: source)
+            let provider = NSItemProvider()
+            provider.suggestedName = source.lastPathComponent
+            provider.registerFileRepresentation(
+                forTypeIdentifier: UTType.jpeg.identifier, fileOptions: [.openInPlace],
+                visibility: .all
+            ) { completion in
+                completion(source, true, nil)
+                return nil
+            }
+            _ = try await FileMannMediaRepresentation.stageProvider(
+                provider, selectionIndex: index, inbox: inbox, batchID: batch.id
+            )
+        }
+        try fm.removeItem(at: source)
+        let result = try ShareInbox.ingest(from: inbox, existing: []) { _ in }
+        XCTAssertEqual(result.received, 10)
+        XCTAssertTrue(result.missing.isEmpty)
+        XCTAssertEqual(result.added.compactMap(\.shareSelectionIndex), Array(1...10))
+        XCTAssertEqual(Set(result.added.map(\.remoteFileName)).count, 10)
+        let queued = try result.added.map { task in
+            let relative = try XCTUnwrap(task.sourceRelativePath)
+            return try Data(contentsOf: inbox.appendingPathComponent(relative))
+        }
+        XCTAssertEqual(queued, originals)
     }
 
     func testEmptySourceMustNotCountAsStaged() throws {
