@@ -1,4 +1,5 @@
 import XCTest
+import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 @testable import FileMann
@@ -40,6 +41,89 @@ final class ShareJPEGReviewTests: XCTestCase {
             return nil
         }
         return provider
+    }
+
+    @MainActor
+    func testRecoveryRetainsCaptureTimeForApprovedLiveStillAfterQueueReload() async throws {
+        let input = try photo(42)
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(input as CFURL, nil))
+        let output = root.appendingPathComponent("IMG_0042.JPG")
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(
+            output as CFURL, UTType.jpeg.identifier as CFString, 1, nil
+        ))
+        CGImageDestinationAddImageFromSource(destination, source, 0, [
+            kCGImagePropertyExifDictionary as String: [
+                kCGImagePropertyExifDateTimeOriginal as String: "2024:09:07 12:34:56"
+            ]
+        ] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        let sender = provider(output, heicName: false)
+        sender.registerDataRepresentation(forTypeIdentifier: LivePhotoArchive.identifier, visibility: .all) {
+            $0(nil, CocoaError(.fileReadNoSuchFile))
+            return nil
+        }
+        let item = NSExtensionItem()
+        item.attachments = [sender]
+        let model = ShareImportModel(items: [item], inboxDirectory: { self.inbox }) { _ in }
+        model.start()
+        await model.work?.value
+        let capture = try XCTUnwrap(model.issues.first?.still?.capturedAt)
+        model.approveStills()
+        await model.work?.value
+        var disk = Data()
+        _ = try ShareInbox.ingest(from: inbox, existing: []) { disk = try JSONEncoder().encode($0) }
+        let tasks = try JSONDecoder().decode([ArchiveTask].self, from: disk)
+        let again = try ShareInbox.ingest(from: inbox, existing: tasks) { _ in XCTFail("duplicate") }
+        let pending = try XCTUnwrap(again.pendingLive.first)
+        XCTAssertNil(pending.assetID)
+        XCTAssertEqual(pending.capturedAt, capture, "A still with EXIF time must be eligible for suggestions")
+        let kept = try XCTUnwrap(tasks.first)
+        var stale = false
+        let url = try URL(resolvingBookmarkData: kept.bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
+        XCTAssertEqual(ShareStillReview.captureDate(at: url), capture)
+        let prefix = String(pending.batchID.uuidString.prefix(6))
+        let events = try LivePhotoLog.Store.shared.lines().filter { $0.contains(prefix + " #1 ") }
+        XCTAssertTrue(events.contains(where: { $0.contains("独立文件资源不全") }))
+        XCTAssertTrue(events.contains(where: { $0.contains("拍摄时间=1") }))
+        XCTAssertTrue(events.contains(where: { $0.contains("已确认仅保留静态图") }))
+        XCTAssertTrue(events.allSatisfy { !$0.contains("IMG_0042") && !$0.contains("2024:09:07") })
+    }
+
+    func testDiagnosticLogOnlyExportsPublicErrorCodesAndShortBatchReferences() throws {
+        let store = LivePhotoLog.Store(directory: root.appendingPathComponent("logs"))
+        let batch = UUID()
+        let log = LivePhotoLog(batch, 23, store: store)
+        let nested = NSError(domain: NSURLErrorDomain, code: -1009,
+                             userInfo: [NSLocalizedDescriptionKey: "nas-secret-user:/private/IMG_0098.HEIC"])
+        let error = NSError(domain: "PHPhotosErrorDomain", code: 3164, userInfo: [
+            NSUnderlyingErrorKey: nested, NSFilePathErrorKey: "/private/IMG_0098.HEIC"
+        ])
+        log.note("资源读取失败", ["视频": 1], error: error)
+        log.note("其他错误", error: NSError(domain: "malicious-domain\nprivate-name", code: 42))
+        let reopened = LivePhotoLog.Store(directory: store.directory)
+        let lines = try reopened.lines()
+        XCTAssertEqual(lines.count, 2)
+        let report = reopened.report(lines)
+        XCTAssertTrue(report.contains("\(batch.uuidString.prefix(6)) #23"))
+        XCTAssertTrue(report.contains("PHPhotosErrorDomain(3164)→NSURLErrorDomain(-1009)"))
+        XCTAssertTrue(report.contains("其他(42)"))
+        for secret in [batch.uuidString, "nas-secret", "IMG_0098", "private", "malicious-domain"] {
+            XCTAssertFalse(report.contains(secret))
+        }
+        try reopened.clear()
+        XCTAssertTrue(try store.lines().isEmpty)
+        XCTAssertTrue(fm.fileExists(atPath: inbox.path))
+    }
+
+    func testDiagnosticLogRotationKeepsCompleteUTF8LinesAndLatestEvent() throws {
+        let store = LivePhotoLog.Store(directory: root.appendingPathComponent("bounded"), limit: 1024)
+        let log = LivePhotoLog(store: store)
+        for i in 1...50 { log.note("系统配对验证", ["编号": i]) }
+        let lines = try store.lines()
+        XCTAssertLessThan(lines.count, 50)
+        XCTAssertTrue(lines.last?.hasSuffix("编号=50") == true)
+        XCTAssertTrue(lines.allSatisfy { $0.contains("系统配对验证") && !$0.contains("�") })
+        XCTAssertLessThanOrEqual(lines.joined(separator: "\n").utf8.count, store.limit)
     }
 
     @MainActor

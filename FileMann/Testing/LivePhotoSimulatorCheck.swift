@@ -118,6 +118,15 @@ struct LivePhotoSimulatorCheck: View {
         guard again.added.isEmpty, again.pendingLive.isEmpty, again.livePhotos == 1 else {
             throw LivePhotoArchive.Issue.invalidPair
         }
+        let key = "\(batch.id.uuidString.prefix(6)) #1 "
+        let events = try LivePhotoLog.Store.shared.lines().filter { $0.contains(key) }
+        let text = LivePhotoLog.Store.shared.report(events)
+        guard ["系统标识精确匹配", "选用原始配对", "系统配对验证通过", "队列已保存实况配对"]
+                .allSatisfy({ text.contains($0) }),
+              !text.contains(asset.localIdentifier),
+              !resources.contains(where: { text.contains($0.originalFilename) }) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
     }
 }
 #endif

@@ -6,17 +6,49 @@ import Photos
 enum LivePhotoRecovery {
     enum Match {
         case exact(PHAsset)
-        case suggestions([PHAsset])
+        case suggestions([PHAsset], reason: String?)
     }
 
-    static func lookup(_ request: LiveRecoveryRequest) async -> Match {
-        guard PhotoAssetFilenameResolver.isAuthorized else { return .suggestions([]) }
-        if let id = request.assetID, !id.isEmpty,
-           let asset = PhotoAssetFilenameResolver.accessibleAsset(id),
-           asset.localIdentifier == id, asset.mediaSubtypes.contains(.photoLive) {
-            return .exact(asset)
+    static func lookup(_ request: LiveRecoveryRequest, stillBookmark: Data? = nil) async -> Match {
+        let log = request.log
+        log.note("开始匹配", ["标识": request.assetID == nil ? 0 : 1,
+                          "拍摄时间": request.capturedAt == nil ? 0 : 1,
+                          "队列静态图": stillBookmark == nil ? 0 : 1])
+        guard PhotoAssetFilenameResolver.isAuthorized else {
+            log.permission(PHPhotoLibrary.authorizationStatus(for: .readWrite))
+            return .suggestions([], reason: "未授权读取相册，可手动指定。")
         }
-        guard let date = request.capturedAt else { return .suggestions([]) }
+        var reason = "分享未提供照片标识"
+        if let id = request.assetID, !id.isEmpty {
+            if let asset = PhotoAssetFilenameResolver.accessibleAsset(id), asset.localIdentifier == id {
+                if asset.mediaSubtypes.contains(.photoLive) {
+                    log.note("系统标识精确匹配")
+                    return .exact(asset)
+                }
+                log.note("标识对应的项目未标记为实况")
+                log.resources(PHAssetResource.assetResources(for: asset))
+                reason = "标识对应的照片没有实况标记"
+            } else {
+                log.note("授权范围内找不到对应标识")
+                reason = "授权范围内找不到原件"
+            }
+        }
+        var capture = request.capturedAt
+        if capture == nil, let bookmark = stillBookmark {
+            do {
+                var stale = false
+                let url = try URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil,
+                                  bookmarkDataIsStale: &stale)
+                capture = ShareStillReview.captureDate(at: url)
+                log.note("从队列静态图重读拍摄时间", ["取得": capture == nil ? 0 : 1, "书签过期": stale ? 1 : 0])
+            } catch {
+                log.note("静态图书签不可读", error: error)
+            }
+        }
+        guard let date = capture else {
+            log.note("无可用拍摄时间，无法推荐候选")
+            return .suggestions([], reason: reason + "，也没有可用的拍摄时间。请手动指定。")
+        }
         let options = PHFetchOptions()
         options.predicate = NSPredicate(
             format: "creationDate >= %@ AND creationDate <= %@",
@@ -30,15 +62,20 @@ enum LivePhotoRecovery {
             if asset.mediaSubtypes.contains(.photoLive) { suggestions.append(asset) }
             if suggestions.count == 4 { break }
         }
-        return .suggestions(suggestions)
+        log.note("按拍摄时间查找", ["范围秒": 2, "图像数": found.count, "实况候选": suggestions.count])
+        return .suggestions(suggestions, reason: suggestions.isEmpty
+            ? reason + "，前后两秒内未找到可访问的实况。请手动指定。" : nil)
     }
 
     static func stage(
         _ request: LiveRecoveryRequest, asset: PHAsset, in inbox: URL,
         confirmed: Bool = false
     ) async throws {
+        request.log.note("准备从相册读取", ["手动确认": confirmed ? 1 : 0,
+                                       "实况标记": asset.mediaSubtypes.contains(.photoLive) ? 1 : 0])
         guard asset.mediaSubtypes.contains(.photoLive),
               confirmed || request.assetID == asset.localIdentifier else {
+            request.log.note("跳过非实况或未经确认的项目")
             throw LivePhotoArchive.Issue.invalidPair
         }
         try Task.checkCancellation()

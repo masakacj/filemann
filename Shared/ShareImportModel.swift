@@ -92,6 +92,8 @@ final class ShareImportModel: ObservableObject {
 
     func close() {
         guard phase != .closed else { return }
+        LivePhotoLog(batch?.id).note("分享结束", ["收到": received, "暂存": staged, "完整实况": liveCount,
+                                               "转交": deferredCount, "未处理": issues.count])
         phase = .closed
         work?.cancel()
         issues.forEach { $0.still?.discard() }
@@ -108,6 +110,7 @@ final class ShareImportModel: ObservableObject {
                 let inbox = try inboxDirectory()
                 let receipt = try ShareBatch.begin(received: received, in: inbox)
                 batch = receipt
+                LivePhotoLog(receipt.id).note("系统分享开始", ["收到": received])
                 for (offset, item) in providers.enumerated() {
                     try Task.checkCancellation()
                     let index = offset + 1
@@ -133,6 +136,11 @@ final class ShareImportModel: ObservableObject {
                                 if live { liveCount += 1 }
                             case .needsApproval(let still):
                                 let format = still.signature == .heic ? "HEIC" : "JPEG"
+                                let log = LivePhotoLog(receipt.id, index)
+                                if !live { log.provider(provider) }
+                                log.note("静态图待确认", ["识别实况": live ? 1 : 0, "标识": source.assetID == nil ? 0 : 1,
+                                                      "HEIC": still.signature == .heic ? 1 : 0,
+                                                      "拍摄时间": still.capturedAt == nil ? 0 : 1])
                                 issues.append(ShareIssue(
                                     id: index, provider: provider, name: still.name?.value ?? item.name,
                                     reason: live ? "实况配对未成功，可仅保留 \(format) 静态图。"
@@ -142,6 +150,7 @@ final class ShareImportModel: ObservableObject {
                             }
                         } catch {
                             try Task.checkCancellation()
+                            LivePhotoLog(receipt.id, index).note("分享未暂存", ["识别实况": live ? 1 : 0], error: error)
                             issues.append(ShareIssue(
                                 id: index, provider: provider, name: item.name,
                                 reason: live ? "实况未成对暂存。\(error.localizedDescription)"
@@ -156,6 +165,7 @@ final class ShareImportModel: ObservableObject {
                 if issues.isEmpty { close() } else { phase = .review }
             } catch {
                 guard !Task.isCancelled else { return }
+                LivePhotoLog(batch?.id).note("分享目录或批次初始化失败", error: error)
                 message = error.localizedDescription
                 phase = .ready
             }
@@ -195,6 +205,9 @@ final class ShareImportModel: ObservableObject {
                     progress = Double(offset + 1) / Double(pending.count)
                 }
                 try LiveRecoveryRequest.save(records, in: inboxDirectory())
+                LivePhotoLog(batch.id).note("转交成功", ["数量": records.count,
+                    "含标识": records.filter { $0.assetID != nil }.count,
+                    "含拍摄时间": records.filter { $0.capturedAt != nil }.count])
                 deferredCount += records.count
                 pending.forEach { $0.still?.discard() }
                 issues.removeAll { $0.isLive }
@@ -202,6 +215,7 @@ final class ShareImportModel: ObservableObject {
                 if issues.isEmpty { close() } else { phase = .review }
             } catch {
                 guard !Task.isCancelled else { return }
+                LivePhotoLog(batch.id).note("转交失败", error: error)
                 message = "未能保存待补全列表，可重试。\(error.localizedDescription)"
                 phase = .review
             }
@@ -224,9 +238,13 @@ final class ShareImportModel: ObservableObject {
                     let url = try await candidate.approve(in: inboxDirectory())
                     guard !Task.isCancelled else { return }
                     record(url)
+                    if candidate.isLiveStill {
+                        LivePhotoLog(batch.id, candidate.selectionIndex).note("已确认仅保留静态图")
+                    }
                     issues.removeAll { $0.id == candidate.selectionIndex }
                 } catch {
                     guard !Task.isCancelled else { return }
+                    LivePhotoLog(batch.id, candidate.selectionIndex).note("保留静态图失败", error: error)
                     if let i = issues.firstIndex(where: { $0.id == candidate.selectionIndex }) {
                         issues[i].reason = "暂存失败，可重试。\(error.localizedDescription)"
                     }

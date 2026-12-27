@@ -51,6 +51,7 @@ struct ArchiveTask: Identifiable, Codable, Equatable {
     var shareBatchID: UUID?
     var isCompatibilityJPEG: Bool?
     var isLiveStillOnly: Bool?
+    var liveLocator: LiveStillLocator?
     var livePart: LivePhotoPart?
     var shareFilenameDecision: ShareFilenameDecision?
 

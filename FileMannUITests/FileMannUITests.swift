@@ -49,6 +49,23 @@ final class FileMannUITests: XCTestCase {
     }
     #endif
 
+    func testDiagnosticLogAccessibleWithNoPendingRecovery() {
+        let app = XCUIApplication()
+        configureBaseEnvironment(app)
+        app.launch()
+        let transfer = app.tabBars.buttons["传输"]
+        XCTAssertTrue(transfer.waitForExistence(timeout: 10))
+        transfer.tap()
+        let button = app.buttons["open-live-log"].firstMatch
+        XCTAssertTrue(button.waitForExistence(timeout: 8))
+        button.tap()
+        XCTAssertTrue(app.navigationBars["实况诊断日志"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["复制最近 100 条"].firstMatch.exists)
+        XCTAssertTrue(app.buttons["导出完整日志 TXT"].firstMatch.exists)
+        app.buttons["live-log-done"].firstMatch.tap()
+        XCTAssertTrue(button.waitForExistence(timeout: 5))
+    }
+
     func testSettingsSheetStaysPresentedOnFirstOpen() {
         let app = XCUIApplication()
         configureBaseEnvironment(app)
