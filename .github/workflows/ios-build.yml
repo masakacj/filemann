@@ -202,28 +202,9 @@ jobs:
           xcrun simctl install "$SIM_UDID" "$PWD/build/TestDerivedData/Build/Products/Debug-iphonesimulator/FileMann.app"
           APP_DATA="$(xcrun simctl get_app_container "$SIM_UDID" com.masakacj.filemann data)"
           touch "$APP_DATA/Documents/.filemann-live-ci"
-          # xcodebuild reinstalls its test host. Wait for the running XCTest
-          # process in the dedicated simulator before setting its TCC state.
-          (
-            for i in {1..180}; do
-              dir="$(xcrun simctl get_app_container "$SIM_UDID" com.masakacj.filemann data 2>/dev/null || true)"
-              if [[ -n "$dir" && -f "$dir/Documents/.live-test-ready" ]]; then
-                xcrun simctl privacy "$SIM_UDID" grant photos com.masakacj.filemann
-                echo "Configured Photos for running FileMann simulator test host"
-                touch "$dir/Documents/.live-test-granted"
-                exit 0
-              fi
-              sleep 2
-            done
-            exit 1
-          ) &
-          PHOTO_GRANT=$!
-          trap 'kill "$PHOTO_GRANT" 2>/dev/null || true; cleanup' EXIT
           xctest_args+=(-parallel-testing-enabled NO)
           xcodebuild "${xctest_args[@]}" -resultBundlePath "$PWD/build/test-results/FileMann.xcresult" \
             test-without-building 2>&1 | tee build/logs/xcode-test.log
-          wait "$PHOTO_GRANT"
-          trap cleanup EXIT
           grep -q 'FileMann live pair round trip verified' build/logs/xcode-test.log
 
           python3 Tests/MockWebDAV/assert_requests.py             --local-log build/mock-webdav/local.jsonl             --remote-log build/mock-webdav/remote.jsonl

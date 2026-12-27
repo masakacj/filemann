@@ -78,8 +78,12 @@ enum LivePhotoRestore {
         try Task.checkCancellation()
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
-            request.addResource(with: .photo, fileURL: photo, options: nil)
-            request.addResource(with: .pairedVideo, fileURL: movie, options: nil)
+            let stillOptions = PHAssetResourceCreationOptions()
+            stillOptions.originalFilename = photo.lastPathComponent
+            let movieOptions = PHAssetResourceCreationOptions()
+            movieOptions.originalFilename = movie.lastPathComponent
+            request.addResource(with: .photo, fileURL: photo, options: stillOptions)
+            request.addResource(with: .pairedVideo, fileURL: movie, options: movieOptions)
         }
     }
 }

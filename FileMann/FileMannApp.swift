@@ -50,6 +50,19 @@ struct FileMannApp: App {
 
     var body: some Scene {
         WindowGroup {
+            #if targetEnvironment(simulator)
+            if ProcessInfo.processInfo.environment["FILEMANN_LIVE_UI_TEST"] == "1" {
+                LivePhotoSimulatorCheck()
+            } else {
+                applicationView
+            }
+            #else
+            applicationView
+            #endif
+        }
+    }
+
+    private var applicationView: some View {
             ContentView()
                 .environmentObject(viewModel)
                 .environmentObject(updater)
@@ -79,6 +92,5 @@ struct FileMannApp: App {
                         await updater.checkAutomatically()
                     }
                 }
-        }
     }
 }

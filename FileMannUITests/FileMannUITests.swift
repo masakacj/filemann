@@ -5,6 +5,50 @@ final class FileMannUITests: XCTestCase {
         continueAfterFailure = false
     }
 
+    #if targetEnvironment(simulator)
+    func testLivePhotoRestoreOnDisposableSimulator() throws {
+        let app = XCUIApplication()
+        configureBaseEnvironment(app)
+        app.launchEnvironment["FILEMANN_LIVE_UI_TEST"] = "1"
+        app.launchEnvironment["FILEMANN_TEST_LOCAL_HOST"] = "127.0.0.1"
+        app.launchEnvironment["FILEMANN_TEST_LOCAL_PORT"] = "8765"
+        app.launchEnvironment["FILEMANN_TEST_LOCAL_HTTPS"] = "0"
+        app.launch()
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let result = app.staticTexts["live-check"].firstMatch
+        let deadline = Date().addingTimeInterval(60)
+        while Date() < deadline {
+            if result.exists {
+                let status = result.label
+                if status == "Outside CI" { throw XCTSkip("Requires a disposable CI simulator") }
+                if status == "Verified" {
+                    print("FileMann live pair round trip verified")
+                    return
+                }
+                if status.hasPrefix("Error:") { return XCTFail(status) }
+            }
+            guard result.exists, result.label == "CI ready" else {
+                Thread.sleep(forTimeInterval: 0.5)
+                continue
+            }
+            for ui in [springboard, app] {
+                let alert = ui.alerts.firstMatch
+                guard alert.exists, alert.staticTexts.matching(NSPredicate(
+                    format: "label CONTAINS[c] %@ OR label CONTAINS %@ OR label CONTAINS %@",
+                    "Photo", "照片", "相册"
+                )).firstMatch.exists else { continue }
+                let allow = alert.buttons.matching(NSPredicate(
+                    format: "label IN %@", ["Allow Full Access", "Allow Access to All Photos",
+                                            "Allow", "允许完全访问", "允许访问所有照片", "允许"]
+                )).firstMatch
+                if allow.exists { allow.tap() }
+            }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        XCTFail("Timed out waiting for the synthetic Live Photo")
+    }
+    #endif
+
     func testSettingsSheetStaysPresentedOnFirstOpen() {
         let app = XCUIApplication()
         configureBaseEnvironment(app)
