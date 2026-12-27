@@ -48,23 +48,20 @@ final class ShareJPEGReview {
             if candidate.file == nil,
                types.contains(where: FileMannMediaRepresentation.isHEICType),
                types.contains(UTType.jpeg.identifier) {
-                await candidate.requestJPEG(from: provider)
+                try? await FileMannMediaRepresentation.withProviderFile(
+                    provider, restrictedTo: [UTType.jpeg.identifier]
+                ) { url, _ in
+                    try FileMannMediaRepresentation.coordinatedRead(at: url) { source in
+                        candidate.capture(source, sourceName: url.lastPathComponent)
+                        if candidate.file == nil {
+                            throw FileMannMediaRepresentation.RepresentationError.missingMedia
+                        }
+                    }
+                }
                 try Task.checkCancellation()
             }
             if candidate.file != nil { return .needsApproval(candidate) }
             throw candidate.captureError ?? error
-        }
-    }
-
-    private func requestJPEG(from provider: NSItemProvider) async {
-        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-            provider.loadFileRepresentation(forTypeIdentifier: UTType.jpeg.identifier) { url, _ in
-                defer { done.resume() }
-                guard let url else { return }
-                try? FileMannMediaRepresentation.coordinatedRead(at: url) { source in
-                    self.capture(source, sourceName: url.lastPathComponent)
-                }
-            }
         }
     }
 
@@ -86,9 +83,8 @@ final class ShareJPEGReview {
                   Self.preview(at: tmp, maxPixels: 160) != nil else {
                 throw FileMannMediaRepresentation.RepresentationError.missingMedia
             }
-            name = FileMannShareFileNaming.resolveStagedName(
-                suggestedName: suggestedName, sourceFilename: sourceName,
-                typeIdentifier: UTType.jpeg.identifier, signature: .jpeg
+            name = FileMannShareFileNaming.compatibilityJPEGName(
+                suggestedName: suggestedName, sourceName: sourceName
             )
             byteCount = size
             file = tmp

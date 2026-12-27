@@ -225,7 +225,6 @@ enum FileMannShareFileNaming {
         let source = try? validatedOriginal(sourceFilename)
         let suggested = try? validatedOriginal(suggestedName)
         let embedded = try? validatedOriginal(embeddedFilename)
-        let candidates = [source, suggested, embedded]
 
         if let source,
            hasMatchingFormat(
@@ -352,6 +351,23 @@ enum FileMannShareFileNaming {
                 )
             )
         }
+    }
+
+    /// A JPEG representation can be returned under an unrelated temporary
+    /// .jpeg name, or with ".jpeg" appended to the original ".HEIC" name.
+    /// Prefer the sender's reliable HEIC stem for the explicit copy.
+    static func compatibilityJPEGName(
+        suggestedName: String?, sourceName: String
+    ) -> ResolvedShareName? {
+        if let original = try? validatedOriginal(suggestedName),
+           ["heic", "heif"].contains((original as NSString).pathExtension.lowercased()) {
+            let stem = (original as NSString).deletingPathExtension
+            return ResolvedShareName(value: stem + ".JPG", inferredExtension: true)
+        }
+        return resolveStagedName(
+            suggestedName: suggestedName, sourceFilename: sourceName,
+            typeIdentifier: UTType.jpeg.identifier, signature: .jpeg
+        )
     }
 
     static func publishApprovedJPEG(

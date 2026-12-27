@@ -227,10 +227,11 @@ enum FileMannMediaRepresentation {
 
     static func withProviderFile<T>(
         _ provider: NSItemProvider,
+        restrictedTo types: [String]? = nil,
         process: @escaping (URL, String) throws -> T
     ) async throws -> T {
         try await tryOriginalRepresentations(
-            registered: provider.registeredTypeIdentifiers
+            registered: types ?? provider.registeredTypeIdentifiers
         ) { identifier, inPlace in
             try await withCheckedThrowingContinuation {
                 (continuation: CheckedContinuation<T, Error>) in

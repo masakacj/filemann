@@ -89,7 +89,7 @@ final class ShareJPEGReviewTests: XCTestCase {
         for task in after.added {
             let i = try XCTUnwrap(task.shareSelectionIndex)
             XCTAssertEqual(task.isCompatibilityJPEG, true)
-            XCTAssertTrue(task.remoteFileName.lowercased().hasSuffix(".jpg"))
+            XCTAssertEqual(task.remoteFileName, "IMG_\(i).JPG")
             let key = try XCTUnwrap(task.sourceRelativePath)
             XCTAssertEqual(try Data(contentsOf: inbox.appendingPathComponent(key)), originals[i])
         }
@@ -146,6 +146,36 @@ final class ShareJPEGReviewTests: XCTestCase {
         await model.work?.value
         XCTAssertEqual(model.staged, 1)
         XCTAssertEqual(model.phase, .closed)
+    }
+
+    @MainActor
+    func testIndependentlyAdvertisedJPEGIsOfferedAfterUnavailableOriginal() async throws {
+        let photoURL = try photo(9)
+        let sender = NSItemProvider()
+        sender.suggestedName = "旅行 009.HEIC"
+        sender.registerFileRepresentation(
+            forTypeIdentifier: UTType.heic.identifier, fileOptions: [.openInPlace], visibility: .all
+        ) { completion in
+            completion(nil, false, CocoaError(.fileReadNoSuchFile))
+            return nil
+        }
+        sender.registerFileRepresentation(
+            forTypeIdentifier: UTType.jpeg.identifier, fileOptions: [.openInPlace], visibility: .all
+        ) { completion in
+            completion(photoURL, true, nil)
+            return nil
+        }
+        let batch = try ShareBatch.begin(received: 1, in: inbox)
+        let outcome = try await ShareJPEGReview.receive(
+            sender, index: 1, batchID: batch.id, inbox: inbox, filenameHint: nil
+        )
+        guard case .needsApproval(let candidate) = outcome else {
+            return XCTFail("Cannot accept a JPEG as the HEIC original")
+        }
+        XCTAssertEqual(candidate.name?.value, "旅行 009.JPG")
+        XCTAssertTrue(try ShareInbox.ingest(from: inbox, existing: []) { _ in }.added.isEmpty)
+        let staged = try await candidate.approve(in: inbox)
+        XCTAssertEqual(try Data(contentsOf: staged), try Data(contentsOf: photoURL))
     }
 
     @MainActor
