@@ -1,0 +1,191 @@
+import XCTest
+import UIKit
+import UniformTypeIdentifiers
+@testable import FileMann
+
+final class ShareJPEGReviewTests: XCTestCase {
+    private let fm = FileManager.default
+    private var root: URL!
+    private var inbox: URL!
+
+    override func setUpWithError() throws {
+        root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        inbox = root.appendingPathComponent("Incoming-Share", isDirectory: true)
+        try fm.createDirectory(at: inbox, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws { try fm.removeItem(at: root) }
+
+    @MainActor
+    private func photo(_ number: Int) throws -> URL {
+        let rect = CGRect(x: 0, y: 0, width: 80, height: 60)
+        let data = UIGraphicsImageRenderer(size: rect.size).jpegData(withCompressionQuality: 1) { ctx in
+            UIColor(white: CGFloat(number % 20) / 20, alpha: 1).setFill()
+            ctx.fill(rect)
+        }
+        let source = root.appendingPathComponent("IMG_\(number).JPG")
+        try data.write(to: source)
+        return source
+    }
+
+    private func provider(_ file: URL, heicName: Bool, type: UTType = .jpeg) -> NSItemProvider {
+        let provider = NSItemProvider()
+        provider.suggestedName = heicName
+            ? file.deletingPathExtension().appendingPathExtension("HEIC").lastPathComponent
+            : file.lastPathComponent
+        provider.registerFileRepresentation(
+            forTypeIdentifier: type.identifier, fileOptions: [.openInPlace], visibility: .all
+        ) { completion in
+            completion(file, true, nil)
+            return nil
+        }
+        return provider
+    }
+
+    @MainActor
+    func testLargeBatchWaitsForOneDecisionAndPublishesOnlyApprovedJPEGs() async throws {
+        let problemIndices = Array(stride(from: 10, through: 235, by: 25))
+        let item = NSExtensionItem()
+        var originals = [Int: Data]()
+        item.attachments = try (1...247).map { index in
+            let file = try photo(index)
+            let converted = problemIndices.contains(index)
+            if converted { originals[index] = try Data(contentsOf: file) }
+            return provider(file, heicName: converted, type: index == 10 ? .heic : .jpeg)
+        }
+        var results: [Bool] = []
+        let model = ShareImportModel(items: [item], inboxDirectory: { self.inbox }) {
+            results.append($0)
+        }
+        model.start()
+        await model.work?.value
+        XCTAssertEqual(model.phase, .review)
+        XCTAssertEqual(model.staged, 237)
+        XCTAssertEqual(model.pendingJPEGs, 10)
+        XCTAssertEqual(model.issues.map(\.id), problemIndices)
+        XCTAssertTrue(results.isEmpty)
+        let before = try ShareInbox.ingest(from: inbox, existing: []) { _ in }
+        XCTAssertEqual(before.missing, problemIndices)
+        XCTAssertEqual(before.added.count, 237)
+        XCTAssertTrue(before.compatibilityIndices.isEmpty)
+        let previews = try model.issues.map { issue in
+            let url = try XCTUnwrap(issue.jpeg?.file)
+            XCTAssertFalse(url.path.hasPrefix(inbox.path))
+            XCTAssertEqual(try Data(contentsOf: url), originals[issue.id])
+            let image = try XCTUnwrap(ShareJPEGReview.preview(at: url, maxPixels: 48))
+            XCTAssertLessThanOrEqual(max(image.width, image.height), 48)
+            return url
+        }
+        model.approveJPEGs()
+        model.approveJPEGs()
+        await model.work?.value
+        XCTAssertEqual(results, [true])
+        XCTAssertEqual(model.staged, 247)
+        XCTAssertTrue(previews.allSatisfy { !fm.fileExists(atPath: $0.path) })
+        let after = try ShareInbox.ingest(from: inbox, existing: before.added) { _ in }
+        XCTAssertEqual(after.compatibilityIndices, problemIndices)
+        XCTAssertEqual(after.added.count, 10)
+        XCTAssertTrue(after.missing.isEmpty)
+        for task in after.added {
+            let i = try XCTUnwrap(task.shareSelectionIndex)
+            XCTAssertEqual(task.isCompatibilityJPEG, true)
+            XCTAssertTrue(task.remoteFileName.lowercased().hasSuffix(".jpg"))
+            let key = try XCTUnwrap(task.sourceRelativePath)
+            XCTAssertEqual(try Data(contentsOf: inbox.appendingPathComponent(key)), originals[i])
+        }
+        let saved = try JSONEncoder().encode(before.added + after.added)
+        let restored = try JSONDecoder().decode([ArchiveTask].self, from: saved)
+        let again = try ShareInbox.ingest(from: inbox, existing: restored) { _ in XCTFail("repeat write") }
+        XCTAssertEqual(again.compatibilityIndices, problemIndices)
+        XCTAssertTrue(again.added.isEmpty)
+    }
+
+    @MainActor
+    func testDeclineDiscardsPrivateJPEGAndKeepsNormalImage() async throws {
+        let item = NSExtensionItem()
+        item.attachments = [
+            provider(try photo(1), heicName: false),
+            provider(try photo(2), heicName: true),
+            NSItemProvider()
+        ]
+        let model = ShareImportModel(items: [item], inboxDirectory: { self.inbox }) {
+            XCTAssertTrue($0)
+        }
+        model.start()
+        await model.work?.value
+        XCTAssertEqual(model.issues.map(\.id), [2, 3])
+        XCTAssertEqual(model.pendingJPEGs, 1)
+        let privateURL = try XCTUnwrap(model.issues.first?.jpeg?.file)
+        model.close()
+        XCTAssertFalse(fm.fileExists(atPath: privateURL.path))
+        let result = try ShareInbox.ingest(from: inbox, existing: []) { _ in }
+        XCTAssertEqual(result.added.count, 1)
+        XCTAssertEqual(result.missing, [2, 3])
+    }
+
+    @MainActor
+    func testOnlyJPEGsCanBeSavedAndWriteFailureIsRetryable() async throws {
+        let item = NSExtensionItem()
+        item.attachments = [provider(try photo(3), heicName: true)]
+        var fail = false
+        let model = ShareImportModel(items: [item], inboxDirectory: {
+            if fail { throw CocoaError(.fileWriteOutOfSpace) }
+            return self.inbox
+        }) { XCTAssertTrue($0) }
+        model.start()
+        await model.work?.value
+        XCTAssertEqual(model.pendingJPEGs, 1)
+        XCTAssertEqual(model.staged, 0)
+        fail = true
+        model.approveJPEGs()
+        await model.work?.value
+        XCTAssertEqual(model.phase, .review)
+        XCTAssertEqual(model.pendingJPEGs, 1)
+        fail = false
+        model.approveJPEGs()
+        await model.work?.value
+        XCTAssertEqual(model.staged, 1)
+        XCTAssertEqual(model.phase, .closed)
+    }
+
+    @MainActor
+    func testOriginalFromSecondAttemptWinsOverFirstJPEG() async throws {
+        let converted = try photo(6)
+        let original = root.appendingPathComponent("IMG_6.HEIC")
+        let header = Data([0, 0, 0, 20] + Array("ftypheic".utf8) + [UInt8](repeating: 0, count: 8))
+        try header.write(to: original)
+        let sender = NSItemProvider()
+        sender.suggestedName = original.lastPathComponent
+        var attempts = 0
+        sender.registerFileRepresentation(
+            forTypeIdentifier: UTType.heic.identifier, fileOptions: [.openInPlace], visibility: .all
+        ) { completion in
+            attempts += 1
+            completion(attempts == 1 ? converted : original, true, nil)
+            return nil
+        }
+        let batch = try ShareBatch.begin(received: 1, in: inbox)
+        let outcome = try await ShareJPEGReview.receive(
+            sender, index: 1, batchID: batch.id, inbox: inbox, filenameHint: nil
+        )
+        guard case .original(let file) = outcome else { return XCTFail("Original was available") }
+        XCTAssertEqual(try Data(contentsOf: file), header)
+        let result = try ShareInbox.ingest(from: inbox, existing: []) { _ in }
+        XCTAssertEqual(result.added.count, 1)
+        XCTAssertTrue(result.compatibilityIndices.isEmpty)
+    }
+
+    @MainActor
+    func testBrokenJPEGIsNotOfferedAsAUsableCopy() async throws {
+        let file = root.appendingPathComponent("broken.jpg")
+        try Data([0xFF, 0xD8, 0xFF, 0]).write(to: file)
+        let item = NSExtensionItem()
+        item.attachments = [provider(file, heicName: true)]
+        let model = ShareImportModel(items: [item], inboxDirectory: { self.inbox }) { _ in }
+        model.start()
+        await model.work?.value
+        XCTAssertEqual(model.issues.count, 1)
+        XCTAssertEqual(model.pendingJPEGs, 0)
+        XCTAssertEqual(model.staged, 0)
+    }
+}

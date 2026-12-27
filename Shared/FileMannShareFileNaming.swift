@@ -133,6 +133,7 @@ enum FileMannShareFileNaming {
         var batchID: UUID? = nil
         var byteCount: Int64? = nil
         var originalName: String? = nil
+        var isCompatibilityJPEG: Bool? = nil
     }
 
     /// iOS Photos sometimes passes `IMG_0123` with no extension despite
@@ -313,15 +314,24 @@ enum FileMannShareFileNaming {
         typeIdentifier: String,
         selectionIndex: Int,
         batchID: UUID? = nil,
+        jpegReview: ShareJPEGReview? = nil,
         in inbox: URL
     ) throws -> URL {
         return try FileMannMediaRepresentation.coordinatedRead(at: sourceURL) { coordinated in
             // Signature detection, metadata inspection and staging share
             // the provider's single coordinated read window.
-            let signature = try FileMannMediaRepresentation.verifyOriginalRepresentation(
-                at: coordinated, typeIdentifier: typeIdentifier,
-                suggestedName: suggestedName ?? sourceURL.lastPathComponent
-            )
+            let signature: FileMannMediaRepresentation.FileSignature
+            do {
+                signature = try FileMannMediaRepresentation.verifyOriginalRepresentation(
+                    at: coordinated, typeIdentifier: typeIdentifier,
+                    suggestedName: suggestedName ?? sourceURL.lastPathComponent
+                )
+            } catch FileMannMediaRepresentation.RepresentationError.convertedHEICToJPEG {
+                // The provider can revoke this URL as soon as its callback returns.
+                // Retain a private preview candidate, then continue original retries.
+                jpegReview?.capture(coordinated, sourceName: sourceURL.lastPathComponent)
+                throw FileMannMediaRepresentation.RepresentationError.convertedHEICToJPEG
+            }
             let resolved = resolveStagedName(
                 suggestedName: suggestedName,
                 sourceFilename: sourceURL.lastPathComponent,
@@ -342,6 +352,29 @@ enum FileMannShareFileNaming {
                 )
             )
         }
+    }
+
+    static func publishApprovedJPEG(
+        from source: URL, name: ResolvedShareName?, selectionIndex: Int,
+        batchID: UUID, in inbox: URL
+    ) throws -> URL {
+        guard try FileMannMediaRepresentation.fileSignature(at: source) == .jpeg else {
+            throw FileMannMediaRepresentation.RepresentationError.missingMedia
+        }
+        let filename = name?.value ?? temporaryPlaceholder(
+            for: UTType.jpeg.identifier, actualFormat: .jpeg
+        )
+        guard ["jpg", "jpeg"].contains((filename as NSString).pathExtension.lowercased()) else {
+            throw NameError.invalidOriginalFilename
+        }
+        return try copyCoordinatedFile(
+            sourceURL: source, filename: filename, in: inbox,
+            metadata: StagedMetadata(
+                selectionIndex: selectionIndex, needsFilenameDecision: name == nil,
+                inferredExtension: name?.inferredExtension, batchID: batchID,
+                isCompatibilityJPEG: true
+            )
+        )
     }
 
     /// Generated only for local staging. Never silently accepted as the

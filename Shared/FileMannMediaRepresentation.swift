@@ -210,8 +210,9 @@ enum FileMannMediaRepresentation {
                     lastError = error
                     if let format = error as? RepresentationError {
                         switch format {
-                        case .convertedHEICToJPEG, .mismatchedHEICData:
-                            formatError = format
+                        case .convertedHEICToJPEG: formatError = format
+                        case .mismatchedHEICData:
+                            if formatError == nil { formatError = format }
                         case .missingMedia: break
                         }
                     }
@@ -261,14 +262,15 @@ enum FileMannMediaRepresentation {
         selectionIndex: Int,
         inbox: URL,
         batchID: UUID? = nil,
-        originalFilenameHint: String? = nil
+        originalFilenameHint: String? = nil,
+        jpegReview: ShareJPEGReview? = nil
     ) async throws -> URL {
         let name = originalFilenameHint ?? provider.suggestedName
         return try await withProviderFile(provider) { url, identifier in
             try FileMannShareFileNaming.stageForQueue(
                 sourceURL: url, suggestedName: name,
                 typeIdentifier: identifier, selectionIndex: selectionIndex,
-                batchID: batchID, in: inbox
+                batchID: batchID, jpegReview: jpegReview, in: inbox
             )
         }
     }

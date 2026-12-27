@@ -8,11 +8,16 @@ enum ShareInbox {
         var unreadable = 0
         var received = 0
         var missing: [Int] = []
+        var compatibilityIndices: [Int] = []
 
         var summary: String? {
             var lines: [String] = []
             if received > 0 {
                 lines.append("最近一次系统分享：iOS 交付 \(received) 项，当前队列中有 \(received - missing.count) 项。")
+            }
+            if !compatibilityIndices.isEmpty {
+                let indices = compatibilityIndices.prefix(20).map(String.init).joined(separator: "、")
+                lines.append("其中 \(compatibilityIndices.count) 项为已确认的 JPEG 兼容副本（\(indices)\(compatibilityIndices.count > 20 ? "…" : "")）。")
             }
             if !missing.isEmpty {
                 let indices = missing.prefix(20).map(String.init).joined(separator: "、")
@@ -75,7 +80,9 @@ enum ShareInbox {
                 let name = metadata?.originalName ?? key.range(of: "__").map {
                     String(key[$0.upperBound...])
                 } ?? key
-                guard !name.isEmpty, name != ".", name != "..",
+                guard metadata?.isCompatibilityJPEG != true ||
+                        ["jpg", "jpeg"].contains((name as NSString).pathExtension.lowercased()),
+                      !name.isEmpty, name != ".", name != "..",
                       !name.contains("/"), !name.contains("\\"), !name.contains("\0") else {
                     result.unreadable += 1
                     continue
@@ -91,6 +98,7 @@ enum ShareInbox {
                 )
                 task.isShareStaging = true
                 task.shareBatchID = metadata?.batchID
+                task.isCompatibilityJPEG = metadata?.isCompatibilityJPEG
                 task.shareSelectionIndex = metadata?.selectionIndex
                 let pending = metadata?.needsFilenameDecision ??
                     FileMannShareFileNaming.isGeneratedPlaceholderName(name)
@@ -109,6 +117,10 @@ enum ShareInbox {
             })
             result.received = batch.received
             result.missing = (1...batch.received).filter { !delivered.contains($0) }
+            result.compatibilityIndices = queue.compactMap {
+                $0.shareBatchID == batch.id && $0.isCompatibilityJPEG == true
+                    ? $0.shareSelectionIndex : nil
+            }.sorted()
         }
         return result
     }
