@@ -1,4 +1,5 @@
 import XCTest
+import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 @testable import FileMann
@@ -40,6 +41,42 @@ final class ShareJPEGReviewTests: XCTestCase {
             return nil
         }
         return provider
+    }
+
+    @MainActor
+    func testRecoveryRetainsCaptureTimeForApprovedLiveStillAfterQueueReload() async throws {
+        let input = try photo(42)
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(input as CFURL, nil))
+        let output = root.appendingPathComponent("IMG_0042.JPG")
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(
+            output as CFURL, UTType.jpeg.identifier as CFString, 1, nil
+        ))
+        CGImageDestinationAddImageFromSource(destination, source, 0, [
+            kCGImagePropertyExifDictionary as String: [
+                kCGImagePropertyExifDateTimeOriginal as String: "2024:09:07 12:34:56"
+            ]
+        ] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        let sender = provider(output, heicName: false)
+        sender.registerDataRepresentation(forTypeIdentifier: LivePhotoArchive.identifier, visibility: .all) {
+            $0(nil, CocoaError(.fileReadNoSuchFile))
+            return nil
+        }
+        let item = NSExtensionItem()
+        item.attachments = [sender]
+        let model = ShareImportModel(items: [item], inboxDirectory: { self.inbox }) { _ in }
+        model.start()
+        await model.work?.value
+        let capture = try XCTUnwrap(model.issues.first?.still?.capturedAt)
+        model.approveStills()
+        await model.work?.value
+        var disk = Data()
+        _ = try ShareInbox.ingest(from: inbox, existing: []) { disk = try JSONEncoder().encode($0) }
+        let tasks = try JSONDecoder().decode([ArchiveTask].self, from: disk)
+        let again = try ShareInbox.ingest(from: inbox, existing: tasks) { _ in XCTFail("duplicate") }
+        let pending = try XCTUnwrap(again.pendingLive.first)
+        XCTAssertNil(pending.assetID)
+        XCTAssertEqual(pending.capturedAt, capture, "A still with EXIF time must be eligible for suggestions")
     }
 
     @MainActor
