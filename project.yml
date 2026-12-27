@@ -34,7 +34,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.masakacj.filemann
         CODE_SIGN_ENTITLEMENTS: FileMann/FileMann.entitlements
-        MARKETING_VERSION: 1.3.3
+        MARKETING_VERSION: 1.3.4
         CURRENT_PROJECT_VERSION: 1
         SWIFT_VERSION: 5.0
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -85,7 +85,7 @@ targets:
       - path: Shared/FileMannShareGroup.swift
       - path: Shared/FileMannShareFileNaming.swift
       - path: Shared/FileMannMediaRepresentation.swift
-      - path: Shared/ShareJPEGReview.swift
+      - path: Shared/ShareStillReview.swift
       - path: Shared/ShareImportModel.swift
       - path: Shared/LivePhotoArchive.swift
     settings:
@@ -101,7 +101,7 @@ targets:
       path: FileMannShare/Info.plist
       properties:
         CFBundleDisplayName: "传送到 FileMann"
-        CFBundleShortVersionString: "1.3.3"
+        CFBundleShortVersionString: "1.3.4"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services

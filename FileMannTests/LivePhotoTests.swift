@@ -193,6 +193,23 @@ final class LivePhotoTests: XCTestCase {
         let separatelyOffered = try ShareInbox.ingest(from: split, existing: []) { _ in }
         XCTAssertEqual(separatelyOffered.added.count, 2)
         XCTAssertEqual(Set(separatelyOffered.added.compactMap { $0.livePart?.id }).count, 1)
+        // A broken Live Photo object does not preclude a valid split pair.
+        // Neither component should be offered for standalone approval here.
+        separate.registerDataRepresentation(forTypeIdentifier: LivePhotoArchive.identifier, visibility: .all) {
+            $0(nil, CocoaError(.fileReadNoSuchFile))
+            return nil
+        }
+        let review = root.appendingPathComponent("review", isDirectory: true)
+        try fm.createDirectory(at: review, withIntermediateDirectories: true)
+        let batch = try ShareBatch.begin(received: 1, in: review)
+        let outcome = try await ShareStillReview.receive(
+            separate, index: 1, batchID: batch.id, inbox: review, filenameHint: nil, isLive: true
+        )
+        guard case .original = outcome else { return XCTFail("A complete pair must take priority") }
+        let pair = try ShareInbox.ingest(from: review, existing: []) { _ in }
+        XCTAssertEqual(pair.livePhotos, 1)
+        XCTAssertEqual(pair.added.count, 2)
+        XCTAssertTrue(pair.added.allSatisfy { $0.livePart != nil && $0.isLiveStillOnly != true })
         let resources = PHAssetResource.assetResources(for: live)
         _ = try await LivePhotoArchive.stage(resources: resources, index: 1, batchID: nil, inbox: inbox)
         let tasks = try ShareInbox.ingest(from: inbox, existing: []) { _ in }.added
