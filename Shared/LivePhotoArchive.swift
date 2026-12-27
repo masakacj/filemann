@@ -59,10 +59,11 @@ enum LivePhotoArchive {
             provider.canLoadObject(ofClass: PHLivePhoto.self)
     }
 
-    static func load(from provider: NSItemProvider) async throws -> PHLivePhoto {
+    static func load(from provider: NSItemProvider, log: LivePhotoLog? = nil) async throws -> PHLivePhoto {
         try await withCheckedThrowingContinuation { continuation in
-            provider.loadObject(ofClass: PHLivePhoto.self) { object, _ in
+            provider.loadObject(ofClass: PHLivePhoto.self) { object, error in
                 guard let photo = object as? PHLivePhoto else {
+                    log?.note("系统未返回实况对象", error: error)
                     continuation.resume(throwing: Issue.missingPair)
                     return
                 }
@@ -73,8 +74,9 @@ enum LivePhotoArchive {
 
     /// The public PhotoKit validator may issue a degraded placeholder first.
     /// A filename match or a still-only callback is not proof of a valid pair.
-    static func validate(photo: URL, movie: URL) async throws -> PHLivePhoto {
+    static func validate(photo: URL, movie: URL, log: LivePhotoLog? = nil) async throws -> PHLivePhoto {
         try Task.checkCancellation()
+        log?.note("开始系统配对验证")
         return try await withCheckedThrowingContinuation { continuation in
             PHLivePhoto.request(
                 withResourceFileURLs: [photo, movie], placeholderImage: nil,
@@ -82,8 +84,10 @@ enum LivePhotoArchive {
             ) { result, info in
                 if info[PHLivePhotoInfoIsDegradedKey] as? Bool == true { return }
                 if let result {
+                    log?.note("系统配对验证通过")
                     continuation.resume(returning: result)
                 } else {
+                    log?.note("系统配对验证失败", error: info[PHLivePhotoInfoErrorKey] as? Error)
                     continuation.resume(throwing: Issue.invalidPair)
                 }
             }
@@ -94,12 +98,15 @@ enum LivePhotoArchive {
         provider: NSItemProvider, index: Int, batchID: UUID?, inbox: URL,
         review: ShareStillReview? = nil, source: Source? = nil
     ) async throws -> URL {
+        let log = LivePhotoLog(batchID, index)
+        log.provider(provider)
         var failure: Error = Issue.missingPair
         if provider.canLoadObject(ofClass: PHLivePhoto.self) {
-            for _ in 0..<2 {
+            for attempt in 1...2 {
                 try Task.checkCancellation()
                 do {
-                    let live = try await load(from: provider)
+                    log.note("请求实况对象", ["尝试": attempt])
+                    let live = try await load(from: provider, log: log)
                     defer { withExtendedLifetime(live) {} }
                     let resources = PHAssetResource.assetResources(for: live)
                     source?.observe(resources.map(\.assetLocalIdentifier))
@@ -110,6 +117,7 @@ enum LivePhotoArchive {
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
+                    log.note("实况对象读取或暂存失败", ["尝试": attempt], error: error)
                     failure = error
                 }
             }
@@ -127,8 +135,10 @@ enum LivePhotoArchive {
               let movieType = [UTType.quickTimeMovie, .movie, .video].first(where: {
                   types.contains($0.identifier)
               }) else {
+            log.note("独立文件资源不全", ["可读图类型数": photos.count])
             throw failure
         }
+        log.note("尝试单独读取图像和视频")
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -164,6 +174,7 @@ enum LivePhotoArchive {
             }
         }
         let movie = root.appendingPathComponent("movie.mov")
+        log.note("已读取图像，开始读取视频")
         let movieName = try await FileMannMediaRepresentation.withProviderFile(
             provider, restrictedTo: [movieType.identifier]
         ) { url, _ -> String in
@@ -175,13 +186,14 @@ enum LivePhotoArchive {
                 return url.lastPathComponent
             }
         }
-        _ = try await validate(photo: image.0, movie: movie)
+        _ = try await validate(photo: image.0, movie: movie, log: log)
         try Task.checkCancellation()
         let result = try publish(
             photo: image.0, movie: movie, photoName: image.1, movieName: movieName,
             photoType: image.2, index: index, batchID: batchID, inbox: inbox
         )
         published = true
+        log.note("独立文件验证后已成对暂存")
         return result
     }
 
@@ -191,7 +203,14 @@ enum LivePhotoArchive {
         resources: [PHAssetResource], index: Int, batchID: UUID?, inbox: URL,
         review: ShareStillReview? = nil
     ) async throws -> URL {
+        let log = LivePhotoLog(batchID, index)
+        log.resources(resources)
         let version = Self.version(for: resources.map(\.type))
+        switch version {
+        case .original: log.note("选用原始配对")
+        case .edited: log.note("选用编辑版配对")
+        case nil: log.note("缺少同一版本的静态图或配对视频")
+        }
         let stillType = version?.still ?? (resources.contains { $0.type == .photo } ? .photo : .fullSizePhoto)
         guard let still = resources.first(where: { $0.type == stillType }),
               version != nil || review != nil else { throw Issue.missingPair }
@@ -203,11 +222,8 @@ enum LivePhotoArchive {
         defer { try? FileManager.default.removeItem(at: root) }
         let photo = root.appendingPathComponent(requestedHEIC ? "image.heic" : "image.jpg")
         let movie = root.appendingPathComponent("movie.mov")
-        let manager = PHAssetResourceManager.default()
-        let options = PHAssetResourceRequestOptions()
-        options.isNetworkAccessAllowed = true
         try Task.checkCancellation()
-        try await manager.writeData(for: still, toFile: photo, options: options)
+        try await readResource(still, to: photo, log: log, motion: false)
         var published = false
         defer {
             if !published && !Task.isCancelled {
@@ -218,14 +234,18 @@ enum LivePhotoArchive {
         guard let version, let clip = resources.first(where: { $0.type == version.movie }) else {
             throw Issue.missingPair
         }
-        guard still.assetLocalIdentifier == clip.assetLocalIdentifier else { throw Issue.invalidPair }
-        try await manager.writeData(for: clip, toFile: movie, options: options)
+        guard still.assetLocalIdentifier == clip.assetLocalIdentifier else {
+            log.note("图像与视频的资源标识不同")
+            throw Issue.invalidPair
+        }
+        try await readResource(clip, to: movie, log: log, motion: true)
         try Task.checkCancellation()
         let signature = try FileMannMediaRepresentation.fileSignature(at: photo)
         guard signature == .heic || (!requestedHEIC && signature == .jpeg) else {
+            log.note("图像格式与原件不符", ["要求HEIC": requestedHEIC ? 1 : 0, "收到JPEG": signature == .jpeg ? 1 : 0])
             throw Issue.incompatibleStill
         }
-        _ = try await validate(photo: photo, movie: movie)
+        _ = try await validate(photo: photo, movie: movie, log: log)
         try Task.checkCancellation()
         let result = try publish(
             photo: photo, movie: movie, photoName: still.originalFilename,
@@ -233,7 +253,45 @@ enum LivePhotoArchive {
             batchID: batchID, inbox: inbox, edited: version == .edited
         )
         published = true
+        log.note("相册实况已成对暂存")
         return result
+    }
+
+    private static func readResource(
+        _ resource: PHAssetResource, to file: URL, log: LivePhotoLog, motion: Bool
+    ) async throws {
+        let options = PHAssetResourceRequestOptions()
+        options.isNetworkAccessAllowed = true
+        let progress = CloudProgress()
+        options.progressHandler = { fraction in
+            if let percent = progress.sample(fraction) {
+                log.note("iCloud 下载进度", ["视频": motion ? 1 : 0, "百分比": percent])
+            }
+        }
+        let started = ProcessInfo.processInfo.systemUptime
+        log.note("开始读取资源", ["视频": motion ? 1 : 0, "允许联网": 1])
+        do {
+            try await PHAssetResourceManager.default().writeData(for: resource, toFile: file, options: options)
+            let elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+            log.note("资源读取完成", ["视频": motion ? 1 : 0, "耗时毫秒": elapsed])
+        } catch {
+            log.note("资源读取失败", ["视频": motion ? 1 : 0], error: error)
+            throw error
+        }
+    }
+
+    private final class CloudProgress {
+        private let lock = NSLock()
+        private var last = -1
+        func sample(_ fraction: Double) -> Int? {
+            guard fraction.isFinite else { return nil }
+            let value = Int(min(1, max(0, fraction)) * 100)
+            lock.lock()
+            defer { lock.unlock() }
+            guard value / 25 > last else { return nil }
+            last = value / 25
+            return value
+        }
     }
 
     static func publish(

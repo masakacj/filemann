@@ -112,6 +112,7 @@ enum ShareInbox {
                 task.livePart = metadata?.livePart
                 task.isCompatibilityJPEG = metadata?.isCompatibilityJPEG
                 task.isLiveStillOnly = metadata?.isLiveStillOnly
+                task.liveLocator = metadata?.liveLocator
                 task.shareSelectionIndex = metadata?.selectionIndex
                 let pending = metadata?.needsFilenameDecision ??
                     FileMannShareFileNaming.isGeneratedPlaceholderName(name)
@@ -132,7 +133,17 @@ enum ShareInbox {
         }
         result.unreadable += stagedCount - result.added.count
         let queue = existing + result.added
-        if !result.added.isEmpty { try persist(queue) }
+        if !result.added.isEmpty {
+            do { try persist(queue) }
+            catch {
+                LivePhotoLog().note("队列持久化失败", ["新增任务": result.added.count], error: error)
+                throw error
+            }
+            for task in result.added where task.livePart?.role == .still {
+                LivePhotoLog(task.shareBatchID, task.shareSelectionIndex)
+                    .note("队列已保存实况配对", ["编辑版": task.livePart?.edited == true ? 1 : 0])
+            }
+        }
         // A failed queue commit must leave the handoff intact. After a crash
         // between commit and cleanup, exact batch/selection keys deduplicate it.
         let allPairs = completePairs(in: queue)
@@ -146,6 +157,7 @@ enum ShareInbox {
             result.pendingLive = requests.filter { !resolved.contains($0.id) }
             try LiveRecoveryRequest.remove(Set(requests.map(\.id)).intersection(resolved), in: inbox)
         } catch {
+            LivePhotoLog().note("待补全记录读取或清理失败", error: error)
             result.recoveryError = "待补全列表读写失败，请重新检查分享暂存区。"
         }
         var keysSeen = Set(result.pendingLive.map(\.id))
@@ -156,8 +168,9 @@ enum ShareInbox {
             result.stillOnlyCount += 1
             if keysSeen.insert(key).inserted {
                 result.pendingLive.append(LiveRecoveryRequest(
-                    batchID: batch, index: index, assetID: nil, name: task.displayName,
-                    details: nil, preview: nil, created: task.sourceModifiedAt ?? .distantPast
+                    batchID: batch, index: index, assetID: task.liveLocator?.assetID, name: task.displayName,
+                    details: nil, preview: nil, created: task.sourceModifiedAt ?? .distantPast,
+                    capturedAt: task.liveLocator?.capturedAt
                 ))
             }
         }

@@ -19,6 +19,7 @@ final class ShareStillReview {
     private(set) var signature: FileMannMediaRepresentation.FileSignature?
     private(set) var details: String?
     private(set) var capturedAt: Date?
+    private var assetID: String?
     private var byteCount: Int?
     private var captureError: Error?
 
@@ -59,6 +60,8 @@ final class ShareStillReview {
             try Task.checkCancellation()
             let types = provider.registeredTypeIdentifiers
             if isLive {
+                candidate.assetID = source?.assetID
+                LivePhotoLog(batchID, index).note("未能成对读取，尝试保留静态图", error: error)
                 // Even a sender with no separately advertised movie may have a
                 // perfectly readable still. A plain JPEG here still needs consent.
                 try await candidate.recoverStill(from: provider, types: types)
@@ -146,20 +149,30 @@ final class ShareStillReview {
         if let date = exif?[kCGImagePropertyExifDateTimeOriginal as String] as? String,
            !date.isEmpty {
             parts.append(String(date.prefix(19)))
-            if isLiveStill {
-                // Time narrows the list for the user. It never proves identity.
-                let parser = DateFormatter()
-                parser.locale = Locale(identifier: "en_US_POSIX")
-                let offset = exif?["OffsetTimeOriginal"] as? String ?? ""
-                parser.dateFormat = offset.isEmpty ? "yyyy:MM:dd HH:mm:ss" : "yyyy:MM:dd HH:mm:ssXXXXX"
-                capturedAt = parser.date(from: String(date.prefix(19)) + offset)
-            }
+            if isLiveStill { capturedAt = Self.captureDate(exif) }
         }
         if let width = properties[kCGImagePropertyPixelWidth as String] as? Int,
            let height = properties[kCGImagePropertyPixelHeight as String] as? Int {
             parts.append("\(width) × \(height)")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private static func captureDate(_ exif: [String: Any]?) -> Date? {
+        guard let date = exif?[kCGImagePropertyExifDateTimeOriginal as String] as? String else { return nil }
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        let offset = exif?["OffsetTimeOriginal"] as? String ?? ""
+        parser.dateFormat = offset.isEmpty ? "yyyy:MM:dd HH:mm:ss" : "yyyy:MM:dd HH:mm:ssXXXXX"
+        return parser.date(from: String(date.prefix(19)) + offset)
+    }
+
+    /// For copies staged before 1.3.6. Read tags only during a requested match.
+    static func captureDate(at file: URL) -> Date? {
+        guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]
+        else { return nil }
+        return captureDate(properties[kCGImagePropertyExifDictionary as String] as? [String: Any])
     }
 
     static func preview(at file: URL, maxPixels: Int) -> CGImage? {
@@ -192,7 +205,8 @@ final class ShareStillReview {
         }
         let staged = try FileMannShareFileNaming.publishApprovedStill(
             from: file, name: name, signature: signature, isLiveStill: isLiveStill,
-            selectionIndex: selectionIndex, batchID: batchID, in: inbox
+            selectionIndex: selectionIndex, batchID: batchID,
+            locator: isLiveStill ? LiveStillLocator(assetID: assetID, capturedAt: capturedAt) : nil, in: inbox
         )
         discard()
         return staged

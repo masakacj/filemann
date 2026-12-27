@@ -79,6 +79,10 @@ struct OriginalPhotosPicker: UIViewControllerRepresentable {
             // Never request a UIImage, which decodes/re-encodes HEIC as JPEG.
             picker.dismiss(animated: true)
             guard !results.isEmpty else { return }
+            if liveOnly {
+                LivePhotoLog().note("从相册导入实况原件", ["选择": results.count])
+                LivePhotoLog().permission(PHPhotoLibrary.authorizationStatus(for: .readWrite))
+            }
 
             Task { @MainActor in
                 var imported = 0
@@ -89,8 +93,15 @@ struct OriginalPhotosPicker: UIViewControllerRepresentable {
                     for (index, result) in results.enumerated() {
                         onProgress(index + 1, results.count)
                         do {
-                            if let asset = PhotoAssetFilenameResolver.accessibleAsset(result.assetIdentifier),
-                               asset.mediaSubtypes.contains(.photoLive) {
+                            let asset = PhotoAssetFilenameResolver.accessibleAsset(result.assetIdentifier)
+                            if liveOnly || asset?.mediaSubtypes.contains(.photoLive) == true {
+                                LivePhotoLog(nil, index + 1).note("相册选择器返回", [
+                                    "标识": result.assetIdentifier == nil ? 0 : 1,
+                                    "相册可读": asset == nil ? 0 : 1,
+                                    "实况标记": asset?.mediaSubtypes.contains(.photoLive) == true ? 1 : 0
+                                ])
+                            }
+                            if let asset, asset.mediaSubtypes.contains(.photoLive) {
                                 _ = try await LivePhotoArchive.stage(
                                     resources: PHAssetResource.assetResources(for: asset),
                                     index: index + 1, batchID: nil, inbox: inbox
@@ -111,6 +122,7 @@ struct OriginalPhotosPicker: UIViewControllerRepresentable {
                                 onBatchStaged()
                             }
                         } catch {
+                            LivePhotoLog(nil, index + 1).note("相册导入失败", error: error)
                             failed += 1
                             if failures.count < 3 {
                                 failures.append(

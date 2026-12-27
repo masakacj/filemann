@@ -135,6 +135,7 @@ enum FileMannShareFileNaming {
         var originalName: String? = nil
         var isCompatibilityJPEG: Bool? = nil
         var isLiveStillOnly: Bool? = nil
+        var liveLocator: LiveStillLocator? = nil
         var livePart: LivePhotoPart? = nil
     }
 
@@ -376,7 +377,7 @@ enum FileMannShareFileNaming {
     static func publishApprovedStill(
         from source: URL, name: ResolvedShareName?,
         signature: FileMannMediaRepresentation.FileSignature, isLiveStill: Bool,
-        selectionIndex: Int, batchID: UUID, in inbox: URL
+        selectionIndex: Int, batchID: UUID, locator: LiveStillLocator? = nil, in inbox: URL
     ) throws -> URL {
         guard signature == .jpeg || (isLiveStill && signature == .heic),
               try FileMannMediaRepresentation.fileSignature(at: source) == signature else {
@@ -393,7 +394,8 @@ enum FileMannShareFileNaming {
                 selectionIndex: selectionIndex, needsFilenameDecision: name == nil,
                 inferredExtension: name?.inferredExtension, batchID: batchID,
                 isCompatibilityJPEG: signature == .jpeg ? true : nil,
-                isLiveStillOnly: isLiveStill ? true : nil
+                isLiveStillOnly: isLiveStill ? true : nil,
+                liveLocator: isLiveStill ? locator : nil
             )
         )
     }

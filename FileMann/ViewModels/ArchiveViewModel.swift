@@ -222,6 +222,10 @@ final class ArchiveViewModel: ObservableObject {
             let result = try ShareInbox.ingest(
                 from: inbox, existing: tasks, persist: TaskStore.commitTasks
             )
+            if pendingLive.map(\.id) != result.pendingLive.map(\.id) || result.unreadable > 0 {
+                LivePhotoLog().note("主 App 检查暂存区", ["待补全": result.pendingLive.count,
+                                      "仅静态图": result.stillOnlyCount, "暂不可读": result.unreadable])
+            }
             shareInboxSummary = result.summary
             pendingLive = result.pendingLive
             shareReadFailed = result.recoveryError != nil
@@ -233,6 +237,7 @@ final class ArchiveViewModel: ObservableObject {
                 (unnamed > 0 ? "，其中 \(unnamed) 项待确认文件名" : "")
         } catch {
             shareReadFailed = true
+            LivePhotoLog().note("主 App 读取共享目录失败", error: error)
             shareInboxSummary = "分享队列未能完成读取或保存。请重试。\n\(error.localizedDescription)"
         }
     }

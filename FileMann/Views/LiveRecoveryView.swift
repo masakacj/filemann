@@ -13,6 +13,7 @@ struct LiveRecoveryView: View {
     @State private var confirmation: Choice?
     @State private var removal: LiveRecoveryRequest?
     @State private var stopAfterCurrent = false
+    @State private var showLog = false
 
     private struct Choice: Identifiable {
         let request: LiveRecoveryRequest
@@ -48,17 +49,27 @@ struct LiveRecoveryView: View {
             .navigationTitle("待补全实况")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("诊断日志") { showLog = true }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }.disabled(busy)
                 }
             }
         }
         .interactiveDismissDisabled(busy)
+        .sheet(isPresented: $showLog) { LivePhotoLogView() }
         .sheet(item: $picker) { request in
             ReplacementPicker { selected in
                 picker = nil
-                guard let selected, !busy else { return }
+                guard let selected, !busy else {
+                    request.log.note("未指定实况")
+                    return
+                }
                 let asset = PhotoAssetFilenameResolver.accessibleAsset(selected.assetIdentifier)
+                request.log.note("手动指定", ["标识": selected.assetIdentifier == nil ? 0 : 1,
+                                         "相册可读": asset == nil ? 0 : 1])
+                request.log.permission(PHPhotoLibrary.authorizationStatus(for: .readWrite))
                 recover(request, asset: asset, provider: selected.itemProvider)
             }
         }
@@ -84,11 +95,15 @@ struct LiveRecoveryView: View {
         }
     }
 
-    @ViewBuilder private func recoveryRow(_ request: LiveRecoveryRequest) -> some View {
-        let kept = model.tasks.first {
+    private func keptStill(_ request: LiveRecoveryRequest) -> ArchiveTask? {
+        model.tasks.first {
             $0.isLiveStillOnly == true && $0.shareBatchID == request.batchID &&
                 $0.shareSelectionIndex == request.index
         }
+    }
+
+    @ViewBuilder private func recoveryRow(_ request: LiveRecoveryRequest) -> some View {
+        let kept = keptStill(request)
         HStack(spacing: 12) {
             Group {
                 if let data = request.preview, let image = UIImage(data: data) {
@@ -121,7 +136,10 @@ struct LiveRecoveryView: View {
                 }
             }
         }
-        Button("手动指定对应实况") { picker = request }
+        Button("手动指定对应实况") {
+            request.log.note("打开手动选择器")
+            picker = request
+        }
         if kept == nil {
             Button("移除待补全记录", role: .destructive) { removal = request }
         }
@@ -132,9 +150,12 @@ struct LiveRecoveryView: View {
         busy = true
         stopAfterCurrent = false
         status = "正在检查相册权限…"
+        let session = LivePhotoLog()
+        session.note("批量补全开始", ["待补全": model.pendingLive.count])
         Task {
             defer { busy = false }
             let access = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+            session.permission(access)
             guard access == .authorized || access == .limited else {
                 status = "没有相册读取权限，可逐项手动指定实况。"
                 return
@@ -144,15 +165,18 @@ struct LiveRecoveryView: View {
             for (offset, request) in pending.enumerated() {
                 if stopAfterCurrent { break }
                 status = "正在匹配 \(offset + 1)/\(pending.count)…"
-                switch await LivePhotoRecovery.lookup(request) {
+                let bookmark = keptStill(request)?.bookmark
+                switch await LivePhotoRecovery.lookup(request, stillBookmark: bookmark) {
                 case .exact(let asset):
                     if await stage(request, asset: asset, confirmed: false) { recovered += 1 }
-                case .suggestions(let matches):
+                case .suggestions(let matches, let reason):
                     candidates[request.id] = matches
-                    messages[request.id] = matches.isEmpty ? "未找到可确认的原件，请手动指定。" : nil
+                    messages[request.id] = reason
                 }
             }
             status = "已补全 \(recovered) 张，仍有 \(model.pendingLive.count) 张待处理。"
+            session.note("批量补全结束", ["已补全": recovered, "待处理": model.pendingLive.count,
+                                      "提前停止": stopAfterCurrent ? 1 : 0])
         }
     }
 
@@ -172,6 +196,7 @@ struct LiveRecoveryView: View {
     ) async -> Bool {
         model.importShareInbox()
         guard !model.shareReadFailed, model.pendingLive.contains(where: { $0.id == request.id }) else {
+            request.log.note("补全前检查未通过", ["读取异常": model.shareReadFailed ? 1 : 0])
             messages[request.id] = "请先重新检查分享暂存区。"
             return false
         }
@@ -181,6 +206,7 @@ struct LiveRecoveryView: View {
             if let asset {
                 try await LivePhotoRecovery.stage(request, asset: asset, in: inbox, confirmed: confirmed)
             } else if confirmed, let provider {
+                request.log.note("通过系统选择器读取资源")
                 _ = try await LivePhotoArchive.stage(
                     provider: provider, index: request.index, batchID: request.batchID, inbox: inbox
                 )
@@ -189,11 +215,14 @@ struct LiveRecoveryView: View {
             }
             model.importShareInbox()
             guard !model.shareReadFailed, !model.pendingLive.contains(where: { $0.id == request.id }) else {
+                request.log.note("队列保存未确认", ["读取异常": model.shareReadFailed ? 1 : 0])
                 messages[request.id] = "原件已暂存，队列保存未确认。请重新检查分享暂存区。"
                 return false
             }
+            request.log.note("补全成功，已成对入队")
             return true
         } catch {
+            request.log.note("补全失败", error: error)
             messages[request.id] = "读取或验证失败，可重试。\(error.localizedDescription)"
             return false
         }

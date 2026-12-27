@@ -1,5 +1,11 @@
 import Foundation
 
+/// Private queue data. Never include the values in diagnostic exports.
+struct LiveStillLocator: Codable, Equatable {
+    let assetID: String?
+    let capturedAt: Date?
+}
+
 /// Only a locator and a small reference image cross the process boundary.
 /// A provider URL is valid only in the share extension's callback.
 struct LiveRecoveryRequest: Codable, Identifiable {

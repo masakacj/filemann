@@ -11,6 +11,7 @@ struct TransferQueueView: View {
     }
     @State private var importMode: ImportMode?
     @State private var showLiveRecovery = false
+    @State private var showLiveLog = false
     @State private var requestingLiveAccess = false
     @State private var isShowingClearConfirmation = false
     @State private var isShowingRename = false
@@ -371,6 +372,10 @@ struct TransferQueueView: View {
             .onAppear { model.importShareInbox() }
             .refreshable { model.importShareInbox() }
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("实况日志") { showLiveLog = true }
+                        .accessibilityIdentifier("open-live-log")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         Button("清理已完成任务") {
@@ -390,6 +395,7 @@ struct TransferQueueView: View {
                 }
             }
         }
+        .sheet(isPresented: $showLiveLog) { LivePhotoLogView() }
         .sheet(isPresented: $showLiveRecovery) {
             LiveRecoveryView().environmentObject(model)
         }
