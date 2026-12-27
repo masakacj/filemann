@@ -526,6 +526,24 @@ final class FileMannShareGroupTests: XCTestCase {
         }
     }
 
+    func testJPEGResponseIsNotHiddenByAnotherInvalidHEICRepresentation() async {
+        do {
+            let _: String = try await FileMannMediaRepresentation.tryOriginalRepresentations(
+                registered: [UTType.heic.identifier]
+            ) { _, inPlace in
+                if inPlace {
+                    throw FileMannMediaRepresentation.RepresentationError.convertedHEICToJPEG
+                }
+                throw FileMannMediaRepresentation.RepresentationError.mismatchedHEICData
+            }
+            XCTFail("Invalid payloads cannot be originals")
+        } catch FileMannMediaRepresentation.RepresentationError.convertedHEICToJPEG {
+            // The share sheet can explain the JPEG response even after retries.
+        } catch {
+            XCTFail("The final retry hid the JPEG response: \(error)")
+        }
+    }
+
     func testActualHEICBytesAreNotJPEG() throws {
         let heicHeader = Data(
             [0, 0, 0, 24] + Array("ftypheic".utf8) +

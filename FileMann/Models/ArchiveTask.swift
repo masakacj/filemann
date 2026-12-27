@@ -49,6 +49,7 @@ struct ArchiveTask: Identifiable, Codable, Equatable {
     var isShareStaging: Bool?
     var shareSelectionIndex: Int?
     var shareBatchID: UUID?
+    var isCompatibilityJPEG: Bool?
     var shareFilenameDecision: ShareFilenameDecision?
 
     var needsShareFilenameDecision: Bool {

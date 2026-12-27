@@ -133,6 +133,7 @@ enum FileMannShareFileNaming {
         var batchID: UUID? = nil
         var byteCount: Int64? = nil
         var originalName: String? = nil
+        var isCompatibilityJPEG: Bool? = nil
     }
 
     /// iOS Photos sometimes passes `IMG_0123` with no extension despite
@@ -224,7 +225,6 @@ enum FileMannShareFileNaming {
         let source = try? validatedOriginal(sourceFilename)
         let suggested = try? validatedOriginal(suggestedName)
         let embedded = try? validatedOriginal(embeddedFilename)
-        let candidates = [source, suggested, embedded]
 
         if let source,
            hasMatchingFormat(
@@ -313,15 +313,24 @@ enum FileMannShareFileNaming {
         typeIdentifier: String,
         selectionIndex: Int,
         batchID: UUID? = nil,
+        jpegReview: ShareJPEGReview? = nil,
         in inbox: URL
     ) throws -> URL {
         return try FileMannMediaRepresentation.coordinatedRead(at: sourceURL) { coordinated in
             // Signature detection, metadata inspection and staging share
             // the provider's single coordinated read window.
-            let signature = try FileMannMediaRepresentation.verifyOriginalRepresentation(
-                at: coordinated, typeIdentifier: typeIdentifier,
-                suggestedName: suggestedName ?? sourceURL.lastPathComponent
-            )
+            let signature: FileMannMediaRepresentation.FileSignature
+            do {
+                signature = try FileMannMediaRepresentation.verifyOriginalRepresentation(
+                    at: coordinated, typeIdentifier: typeIdentifier,
+                    suggestedName: suggestedName ?? sourceURL.lastPathComponent
+                )
+            } catch FileMannMediaRepresentation.RepresentationError.convertedHEICToJPEG {
+                // The provider can revoke this URL as soon as its callback returns.
+                // Retain a private preview candidate, then continue original retries.
+                jpegReview?.capture(coordinated, sourceName: sourceURL.lastPathComponent)
+                throw FileMannMediaRepresentation.RepresentationError.convertedHEICToJPEG
+            }
             let resolved = resolveStagedName(
                 suggestedName: suggestedName,
                 sourceFilename: sourceURL.lastPathComponent,
@@ -342,6 +351,46 @@ enum FileMannShareFileNaming {
                 )
             )
         }
+    }
+
+    /// A JPEG representation can be returned under an unrelated temporary
+    /// .jpeg name, or with ".jpeg" appended to the original ".HEIC" name.
+    /// Prefer the sender's reliable HEIC stem for the explicit copy.
+    static func compatibilityJPEGName(
+        suggestedName: String?, sourceName: String
+    ) -> ResolvedShareName? {
+        if let original = try? validatedOriginal(suggestedName),
+           ["heic", "heif"].contains((original as NSString).pathExtension.lowercased()) {
+            let stem = (original as NSString).deletingPathExtension
+            return ResolvedShareName(value: stem + ".JPG", inferredExtension: true)
+        }
+        return resolveStagedName(
+            suggestedName: suggestedName, sourceFilename: sourceName,
+            typeIdentifier: UTType.jpeg.identifier, signature: .jpeg
+        )
+    }
+
+    static func publishApprovedJPEG(
+        from source: URL, name: ResolvedShareName?, selectionIndex: Int,
+        batchID: UUID, in inbox: URL
+    ) throws -> URL {
+        guard try FileMannMediaRepresentation.fileSignature(at: source) == .jpeg else {
+            throw FileMannMediaRepresentation.RepresentationError.missingMedia
+        }
+        let filename = name?.value ?? temporaryPlaceholder(
+            for: UTType.jpeg.identifier, actualFormat: .jpeg
+        )
+        guard ["jpg", "jpeg"].contains((filename as NSString).pathExtension.lowercased()) else {
+            throw NameError.invalidOriginalFilename
+        }
+        return try copyCoordinatedFile(
+            sourceURL: source, filename: filename, in: inbox,
+            metadata: StagedMetadata(
+                selectionIndex: selectionIndex, needsFilenameDecision: name == nil,
+                inferredExtension: name?.inferredExtension, batchID: batchID,
+                isCompatibilityJPEG: true
+            )
+        )
     }
 
     /// Generated only for local staging. Never silently accepted as the

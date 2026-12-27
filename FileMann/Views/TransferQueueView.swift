@@ -260,6 +260,13 @@ struct TransferQueueView: View {
                                             ? .red : .secondary
                                     )
                             }
+                            if task.isCompatibilityJPEG == true {
+                                Label("JPEG 兼容副本" + (task.shareSelectionIndex.map {
+                                    " · 分享第 \($0) 项"
+                                } ?? ""), systemImage: "photo.on.rectangle")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            }
                             if task.needsShareFilenameDecision {
                                 HStack(alignment: .top, spacing: 10) {
                                     FileThumbnailView(bookmark: task.bookmark)
