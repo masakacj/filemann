@@ -205,6 +205,18 @@ final class LivePhotoTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(staged[still.remoteFileName])), try Data(contentsOf: photo))
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(staged[motion.remoteFileName])), try Data(contentsOf: movie))
         let ci = fm.fileExists(atPath: NSHomeDirectory() + "/Documents/.filemann-live-ci")
+        if ci {
+            let documents = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents")
+            try Data().write(to: documents.appendingPathComponent(".live-test-ready"))
+            let signal = documents.appendingPathComponent(".live-test-granted")
+            for _ in 0..<180 {
+                if fm.fileExists(atPath: signal.path) { break }
+                try await Task.sleep(nanoseconds: 250_000_000)
+            }
+            guard fm.fileExists(atPath: signal.path) else {
+                return XCTFail("Missing simulator Photos setup signal")
+            }
+        }
         try await LivePhotoRestore.restore(
             photo: entry(still.remoteFileName, size: still.fileSize),
             movie: entry(motion.remoteFileName, size: motion.fileSize),
@@ -214,8 +226,13 @@ final class LivePhotoTests: XCTestCase {
                 return tmp
             }, save: { still, clip in
                 guard ci else { return }
+                for _ in 0..<20 {
+                    if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized { break }
+                    try await Task.sleep(nanoseconds: 250_000_000)
+                }
                 let read = PHPhotoLibrary.authorizationStatus(for: .readWrite)
                 let add = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+                print("Simulator Photos host=\(Bundle.main.bundleIdentifier ?? "-") readWrite=\(read.rawValue) addOnly=\(add.rawValue)")
                 guard read == .authorized, add == .authorized else {
                     return XCTFail("CI simulator Photos readWrite=\(read.rawValue) addOnly=\(add.rawValue)")
                 }
