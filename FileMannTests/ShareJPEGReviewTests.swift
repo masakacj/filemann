@@ -89,6 +89,12 @@ final class ShareJPEGReviewTests: XCTestCase {
         XCTAssertEqual(after.compatibilityIndices, failures)
         XCTAssertTrue(after.added.allSatisfy { $0.livePart == nil })
         XCTAssertTrue(after.added.allSatisfy { $0.isLiveStillOnly == true })
+        // A full selection count must not imply the motion tracks made it.
+        let reloaded = try ShareInbox.ingest(from: inbox, existing: first.added + after.added) { _ in
+            XCTFail("rescan must not duplicate stills")
+        }
+        XCTAssertTrue(reloaded.summary?.contains("10 张仅有静态图") == true)
+        XCTAssertTrue(reloaded.summary?.contains("待补全实况") == true)
         XCTAssertEqual(model.staged, 252)
         XCTAssertEqual(model.liveCount, 0)
     }
