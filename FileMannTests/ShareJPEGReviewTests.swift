@@ -43,6 +43,51 @@ final class ShareJPEGReviewTests: XCTestCase {
     }
 
     @MainActor
+    func testLiveShareMissingMovieOffersRealStillBeforePublishing() async throws {
+        let failures = [23, 34, 41, 42, 55, 66, 103, 104, 105, 106]
+        let item = NSExtensionItem()
+        item.attachments = try (1...252).map { index in
+            let live = failures.contains(index)
+            let input = provider(try photo(index), heicName: false, type: live && index % 2 == 1 ? .heic : .jpeg)
+            if live {
+                input.suggestedName = nil
+                input.registerDataRepresentation(
+                    forTypeIdentifier: LivePhotoArchive.identifier, visibility: .all
+                ) { completion in
+                    completion(nil, CocoaError(.fileReadNoSuchFile))
+                    return nil
+                }
+            }
+            return input
+        }
+        let model = ShareImportModel(items: [item], inboxDirectory: { self.inbox }) { _ in }
+        model.start()
+        await model.work?.value
+        XCTAssertEqual(model.phase, .review)
+        XCTAssertEqual(model.staged, 242)
+        XCTAssertEqual(model.liveCount, 0)
+        XCTAssertEqual(model.issues.map(\.id), failures)
+        let first = try ShareInbox.ingest(from: inbox, existing: []) { _ in }
+        XCTAssertEqual(first.missing, failures)
+        XCTAssertEqual(model.pendingJPEGs, 10)
+        for issue in model.issues {
+            let file = try XCTUnwrap(issue.jpeg?.file)
+            XCTAssertNotNil(ShareJPEGReview.preview(at: file, maxPixels: 192))
+            XCTAssertNotNil(ShareJPEGReview.preview(at: file, maxPixels: 1280))
+            XCTAssertEqual(try Data(contentsOf: file), try Data(contentsOf: root.appendingPathComponent("IMG_\(issue.id).JPG")))
+        }
+        model.approveJPEGs()
+        await model.work?.value
+        let after = try ShareInbox.ingest(from: inbox, existing: first.added) { _ in }
+        XCTAssertEqual(after.added.count, 10)
+        XCTAssertTrue(after.missing.isEmpty)
+        XCTAssertEqual(after.compatibilityIndices, failures)
+        XCTAssertTrue(after.added.allSatisfy { $0.livePart == nil })
+        XCTAssertEqual(model.staged, 252)
+        XCTAssertEqual(model.liveCount, 0)
+    }
+
+    @MainActor
     func testLargeBatchWaitsForOneDecisionAndPublishesOnlyApprovedJPEGs() async throws {
         let problemIndices = Array(stride(from: 10, through: 235, by: 25))
         let item = NSExtensionItem()
