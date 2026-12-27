@@ -43,6 +43,59 @@ final class ShareJPEGReviewTests: XCTestCase {
     }
 
     @MainActor
+    func testRecoveryHandoffRecordsIssuesWithoutUploadingPreviewsOrApprovingStillFiles() async throws {
+        let item = NSExtensionItem()
+        item.attachments = try (1...11).map { index in
+            let sender = provider(try photo(index), heicName: false)
+            if index != 1 {
+                sender.registerDataRepresentation(forTypeIdentifier: LivePhotoArchive.identifier, visibility: .all) {
+                    $0(nil, CocoaError(.fileReadNoSuchFile))
+                    return nil
+                }
+            }
+            return sender
+        }
+        var failedWrite = false
+        var finished: [Bool] = []
+        let model = ShareImportModel(items: [item], inboxDirectory: {
+            if failedWrite { throw CocoaError(.fileWriteOutOfSpace) }
+            return self.inbox
+        }) { finished.append($0) }
+        model.start()
+        await model.work?.value
+        let privateFiles = model.issues.compactMap { $0.still?.file }
+        XCTAssertEqual(privateFiles.count, 10)
+        failedWrite = true
+        model.handOffLivePhotos()
+        await model.work?.value
+        XCTAssertEqual(model.phase, .review)
+        XCTAssertTrue(finished.isEmpty)
+        XCTAssertTrue(privateFiles.allSatisfy { fm.fileExists(atPath: $0.path) })
+        failedWrite = false
+        model.handOffLivePhotos()
+        model.handOffLivePhotos()
+        await model.work?.value
+        XCTAssertEqual(finished, [true])
+        XCTAssertEqual(model.deferredCount, 10)
+        XCTAssertEqual(model.staged, 1)
+        XCTAssertTrue(privateFiles.allSatisfy { !fm.fileExists(atPath: $0.path) })
+        let first = try ShareInbox.ingest(from: inbox, existing: []) { _ in }
+        XCTAssertEqual(first.added.count, 1)
+        XCTAssertEqual(first.missing, Array(2...11))
+        XCTAssertEqual(first.pendingLive.map(\.index), Array(2...11))
+        for entry in first.pendingLive {
+            XCTAssertNil(entry.assetID)
+            let data = try XCTUnwrap(entry.preview)
+            XCTAssertNotNil(UIImage(data: data))
+            XCTAssertLessThanOrEqual(data.count, 60_000)
+        }
+        let again = try ShareInbox.ingest(from: inbox, existing: first.added) { _ in XCTFail("duplicate") }
+        XCTAssertEqual(again.pendingLive.count, 10)
+        try LiveRecoveryRequest.remove([first.pendingLive[0].id], in: inbox)
+        XCTAssertEqual(try LiveRecoveryRequest.read(in: inbox).count, 9)
+    }
+
+    @MainActor
     func testLiveShareMissingMovieOffersRealStillBeforePublishing() async throws {
         let failures = [23, 34, 41, 42, 55, 66, 103, 104, 105, 106]
         let item = NSExtensionItem()

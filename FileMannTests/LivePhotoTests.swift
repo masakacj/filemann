@@ -19,6 +19,50 @@ final class LivePhotoTests: XCTestCase {
 
     override func tearDownWithError() throws { try fm.removeItem(at: root) }
 
+    func testResourcePriorityNeverMixesVersionsOrAmbiguousLibraryIDs() {
+        XCTAssertEqual(LivePhotoArchive.version(for: [.fullSizePhoto, .fullSizePairedVideo, .pairedVideo, .photo]), .original)
+        XCTAssertEqual(LivePhotoArchive.version(for: [.photo, .fullSizePairedVideo, .fullSizePhoto]), .edited)
+        XCTAssertNil(LivePhotoArchive.version(for: [.photo, .fullSizePairedVideo]))
+        XCTAssertNil(LivePhotoArchive.version(for: [.fullSizePhoto, .pairedVideo]))
+        XCTAssertNil(LivePhotoArchive.version(for: [.photo, .video]))
+        let source = LivePhotoArchive.Source()
+        source.observe(["", "local-A", "local-A"])
+        XCTAssertEqual(source.assetID, "local-A")
+        source.observe(["local-B"])
+        XCTAssertNil(source.assetID)
+    }
+
+    func testRecoveryQueueCommitMustPrecedeReceiptCleanupAndPreserveOtherBatches() throws {
+        let batch = try ShareBatch.begin(received: 1, in: inbox)
+        let current = LiveRecoveryRequest(batchID: batch.id, index: 1, assetID: nil,
+                                          name: nil, details: nil, preview: nil, created: Date())
+        let other = LiveRecoveryRequest(batchID: UUID(), index: 1, assetID: nil,
+                                        name: nil, details: nil, preview: nil, created: Date())
+        try LiveRecoveryRequest.save([current], in: inbox)
+        try LiveRecoveryRequest.save([other], in: inbox)
+        let photo = root.appendingPathComponent("IMG_2.JPG")
+        let movie = root.appendingPathComponent("IMG_2.MOV")
+        try Data([0xff, 0xd8, 0xff, 0xe0]).write(to: photo)
+        try Data([1, 2, 3]).write(to: movie)
+        _ = try LivePhotoArchive.publish(
+            photo: photo, movie: movie, photoName: "IMG_2.JPG", movieName: "IMG_2.MOV",
+            photoType: UTType.jpeg.identifier, index: 1, batchID: batch.id, inbox: inbox, edited: true
+        )
+        XCTAssertThrowsError(try ShareInbox.ingest(from: inbox, existing: []) { _ in
+            throw CocoaError(.fileWriteOutOfSpace)
+        })
+        XCTAssertEqual(try LiveRecoveryRequest.read(in: inbox).count, 2)
+        let committed = try ShareInbox.ingest(from: inbox, existing: []) { _ in }
+        XCTAssertEqual(committed.livePhotos, 1)
+        XCTAssertTrue(committed.added.allSatisfy { $0.livePart?.edited == true })
+        XCTAssertEqual(committed.pendingLive.map(\.id), [other.id])
+        // Recreate the gap after committing the queue and before removing the receipt.
+        try LiveRecoveryRequest.save([current], in: inbox)
+        let next = try ShareInbox.ingest(from: inbox, existing: committed.added) { _ in XCTFail("duplicate") }
+        XCTAssertEqual(next.pendingLive.map(\.id), [other.id])
+        XCTAssertEqual(try LiveRecoveryRequest.read(in: inbox).map(\.id), [other.id])
+    }
+
     func testIncompletePairCannotEnterQueueOrCountAsTwoSelections() throws {
         let batch = try ShareBatch.begin(received: 1, in: inbox)
         let pair = UUID()

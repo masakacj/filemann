@@ -10,6 +10,8 @@ struct TransferQueueView: View {
         var id: String { rawValue }
     }
     @State private var importMode: ImportMode?
+    @State private var showLiveRecovery = false
+    @State private var requestingLiveAccess = false
     @State private var isShowingClearConfirmation = false
     @State private var isShowingRename = false
     @State private var renamingTask: ArchiveTask?
@@ -50,6 +52,16 @@ struct TransferQueueView: View {
     var body: some View {
         NavigationStack {
             List {
+                if !model.pendingLive.isEmpty {
+                    Section {
+                        Button { showLiveRecovery = true } label: {
+                            Label("待补全实况（\(model.pendingLive.count)）", systemImage: "livephoto")
+                        }
+                        .disabled(model.isRunning)
+                        Text(model.isRunning ? "请先暂停传输再补全。" : "从相册读取原图与配对视频，验证后再加入队列。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
@@ -159,11 +171,19 @@ struct TransferQueueView: View {
                         )
                     }
                     Button {
-                        importMode = .live
+                        requestingLiveAccess = true
+                        Task { @MainActor in
+                            if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined {
+                                _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+                            }
+                            requestingLiveAccess = false
+                            importMode = .live
+                        }
                     } label: {
                         Label("从相册导入实况原件", systemImage: "livephoto")
                     }
-                    Text("实况原图和配对 MOV 分为两个任务。两项均归档后，在 NAS 打开原图即可恢复到相册。")
+                    .disabled(requestingLiveAccess)
+                    Text("授权后优先读取相册原件，可能从 iCloud 下载。也可仅使用系统选择器。原图和 MOV 两项均归档后，在 NAS 打开原图即可恢复。")
                         .font(.caption).foregroundStyle(.secondary)
 
                     HStack {
@@ -272,9 +292,7 @@ struct TransferQueueView: View {
                                     )
                             }
                             if let part = task.livePart {
-                                Label("实况 · \(part.id.uuidString.prefix(6)) · " +
-                                      (part.role == .still ? "静态原图" : "配对 MOV"),
-                                      systemImage: "livephoto")
+                                Label(part.label, systemImage: "livephoto")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             if task.isCompatibilityJPEG == true || task.isLiveStillOnly == true {
@@ -358,7 +376,7 @@ struct TransferQueueView: View {
                         Button("清理已完成任务") {
                             model.clearCompleted()
                         }
-                        if !model.tasks.isEmpty {
+                        if !model.tasks.isEmpty || !model.pendingLive.isEmpty {
                             Button("清空全部任务", role: .destructive) {
                                 isShowingClearConfirmation = true
                             }
@@ -371,6 +389,9 @@ struct TransferQueueView: View {
                     }
                 }
             }
+        }
+        .sheet(isPresented: $showLiveRecovery) {
+            LiveRecoveryView().environmentObject(model)
         }
         .sheet(isPresented: $isShowingFilenameRecoveryPicker) {
             PhotoFilenameRecoveryPicker(
@@ -434,7 +455,7 @@ struct TransferQueueView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("会取消当前上传并删除 FileMann 暂存任务；不删除相册原件和 NAS 已有文件")
+            Text("会取消当前上传并删除 FileMann 暂存任务及待补全记录。相册原件和 NAS 已有文件会保留。")
         }
     }
 }

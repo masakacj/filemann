@@ -18,6 +18,7 @@ final class ShareStillReview {
     private(set) var name: FileMannShareFileNaming.ResolvedShareName?
     private(set) var signature: FileMannMediaRepresentation.FileSignature?
     private(set) var details: String?
+    private(set) var capturedAt: Date?
     private var byteCount: Int?
     private var captureError: Error?
 
@@ -32,7 +33,8 @@ final class ShareStillReview {
 
     static func receive(
         _ provider: NSItemProvider, index: Int, batchID: UUID,
-        inbox: URL, filenameHint: String?, isLive: Bool = false
+        inbox: URL, filenameHint: String?, isLive: Bool = false,
+        source: LivePhotoArchive.Source? = nil
     ) async throws -> Outcome {
         let candidate = ShareStillReview(
             index: index, batchID: batchID,
@@ -42,7 +44,8 @@ final class ShareStillReview {
             let original: URL
             if isLive {
                 original = try await LivePhotoArchive.stage(
-                    provider: provider, index: index, batchID: batchID, inbox: inbox, review: candidate
+                    provider: provider, index: index, batchID: batchID, inbox: inbox, review: candidate,
+                    source: source
                 )
             } else {
                 original = try await FileMannMediaRepresentation.stageProvider(
@@ -128,20 +131,29 @@ final class ShareStillReview {
             byteCount = size
             file = tmp
             signature = kind
-            details = Self.imageDetails(input)
+            details = imageDetails(input)
         } catch {
             try? fm.removeItem(at: tmp)
             captureError = error
         }
     }
 
-    private static func imageDetails(_ input: CGImageSource) -> String? {
+    private func imageDetails(_ input: CGImageSource) -> String? {
+        capturedAt = nil
         guard let properties = CGImageSourceCopyPropertiesAtIndex(input, 0, nil) as? [String: Any] else { return nil }
         var parts = [String]()
         let exif = properties[kCGImagePropertyExifDictionary as String] as? [String: Any]
         if let date = exif?[kCGImagePropertyExifDateTimeOriginal as String] as? String,
            !date.isEmpty {
             parts.append(String(date.prefix(19)))
+            if isLiveStill {
+                // Time narrows the list for the user. It never proves identity.
+                let parser = DateFormatter()
+                parser.locale = Locale(identifier: "en_US_POSIX")
+                let offset = exif?["OffsetTimeOriginal"] as? String ?? ""
+                parser.dateFormat = offset.isEmpty ? "yyyy:MM:dd HH:mm:ss" : "yyyy:MM:dd HH:mm:ssXXXXX"
+                capturedAt = parser.date(from: String(date.prefix(19)) + offset)
+            }
         }
         if let width = properties[kCGImagePropertyPixelWidth as String] as? Int,
            let height = properties[kCGImagePropertyPixelHeight as String] as? Int {
@@ -156,10 +168,13 @@ final class ShareStillReview {
     }
 
     static func thumbnail(_ source: CGImageSource, maxPixels: Int) -> CGImage? {
+        let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]
+        let width = info?[kCGImagePropertyPixelWidth as String] as? Int ?? maxPixels
+        let height = info?[kCGImagePropertyPixelHeight as String] as? Int ?? maxPixels
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+            kCGImageSourceThumbnailMaxPixelSize: min(maxPixels, max(width, height)),
             kCGImageSourceShouldCache: false
         ]
         guard CGImageSourceGetStatus(source) == .statusComplete,
