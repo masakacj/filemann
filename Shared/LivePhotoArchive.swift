@@ -29,7 +29,7 @@ enum LivePhotoArchive {
     }
 
     static func isLive(_ provider: NSItemProvider) -> Bool {
-        provider.registeredTypeIdentifiers.contains(identifier) ||
+        provider.hasItemConformingToTypeIdentifier(identifier) ||
             provider.canLoadObject(ofClass: PHLivePhoto.self)
     }
 
@@ -67,11 +67,63 @@ enum LivePhotoArchive {
     static func stage(
         provider: NSItemProvider, index: Int, batchID: UUID?, inbox: URL
     ) async throws -> URL {
-        let live = try await load(from: provider)
-        defer { withExtendedLifetime(live) {} }
-        return try await stage(
-            resources: PHAssetResource.assetResources(for: live),
-            index: index, batchID: batchID, inbox: inbox
+        if provider.canLoadObject(ofClass: PHLivePhoto.self),
+           let live = try? await load(from: provider) {
+            defer { withExtendedLifetime(live) {} }
+            let resources = PHAssetResource.assetResources(for: live)
+            if resources.contains(where: { $0.type == .photo }),
+               resources.contains(where: { $0.type == .pairedVideo }) {
+                return try await stage(
+                    resources: resources, index: index, batchID: batchID, inbox: inbox
+                )
+            }
+        }
+
+        // A Live Photo sender can expose individual file representations
+        // without providing a loadable PHLivePhoto. Only accept two files
+        // from this selection, after PhotoKit validates the original pair.
+        let types = provider.registeredTypeIdentifiers
+        let photos = types.filter {
+            FileMannMediaRepresentation.isHEICType($0) || $0 == UTType.jpeg.identifier
+        }
+        guard !photos.isEmpty, types.contains(UTType.quickTimeMovie.identifier) else {
+            throw Issue.missingPair
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hint = provider.suggestedName
+        let image = try await FileMannMediaRepresentation.withProviderFile(
+            provider, restrictedTo: photos
+        ) { url, type -> (URL, String, String) in
+            try FileMannMediaRepresentation.coordinatedRead(at: url) { source in
+                let signature = try FileMannMediaRepresentation.verifyOriginalRepresentation(
+                    at: source, typeIdentifier: type, suggestedName: hint
+                )
+                guard signature == .jpeg || signature == .heic else { throw Issue.incompatibleStill }
+                let copy = root.appendingPathComponent(signature == .heic ? "image.heic" : "image.jpg")
+                let name = FileMannShareFileNaming.resolveStagedName(
+                    suggestedName: hint, sourceFilename: url.lastPathComponent,
+                    typeIdentifier: type, signature: signature
+                )
+                try FileManager.default.copyItem(at: source, to: copy)
+                return (copy, name?.value ?? url.lastPathComponent, type)
+            }
+        }
+        let movie = root.appendingPathComponent("movie.mov")
+        let movieName = try await FileMannMediaRepresentation.withProviderFile(
+            provider, restrictedTo: [UTType.quickTimeMovie.identifier]
+        ) { url, _ -> String in
+            try FileMannMediaRepresentation.coordinatedRead(at: url) { source in
+                try FileManager.default.copyItem(at: source, to: movie)
+                return url.lastPathComponent
+            }
+        }
+        _ = try await validate(photo: image.0, movie: movie)
+        try Task.checkCancellation()
+        return try publish(
+            photo: image.0, movie: movie, photoName: image.1, movieName: movieName,
+            photoType: image.2, index: index, batchID: batchID, inbox: inbox
         )
     }
 

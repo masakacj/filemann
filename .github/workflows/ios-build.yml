@@ -200,8 +200,9 @@ jobs:
           xcodebuild "${xctest_args[@]}" build-for-testing 2>&1 | tee build/logs/xcode-test-build.log
           # Only this disposable simulator gets a synthetic Live Photo written to its library.
           xcrun simctl install "$SIM_UDID" "$PWD/build/TestDerivedData/Build/Products/Debug-iphonesimulator/FileMann.app"
+          # "photos" is the full read/write grant. A subsequent add-only
+          # grant can replace it and prevent checking the restored asset.
           xcrun simctl privacy "$SIM_UDID" grant photos com.masakacj.filemann
-          xcrun simctl privacy "$SIM_UDID" grant photos-add com.masakacj.filemann
           APP_DATA="$(xcrun simctl get_app_container "$SIM_UDID" com.masakacj.filemann data)"
           touch "$APP_DATA/Documents/.filemann-live-ci"
           xcodebuild "${xctest_args[@]}" -resultBundlePath "$PWD/build/test-results/FileMann.xcresult" \

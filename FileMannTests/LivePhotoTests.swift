@@ -178,6 +178,21 @@ final class LivePhotoTests: XCTestCase {
             XCTFail("unrelated movie was accepted")
         } catch LivePhotoArchive.Issue.invalidPair {}
         let live = try await LivePhotoArchive.validate(photo: photo, movie: movie)
+        let separate = NSItemProvider()
+        for (type, file) in [(UTType.quickTimeMovie, movie), (UTType.jpeg, photo)] {
+            separate.registerFileRepresentation(
+                forTypeIdentifier: type.identifier, fileOptions: [.openInPlace], visibility: .all
+            ) { completion in
+                completion(file, true, nil)
+                return nil
+            }
+        }
+        let split = root.appendingPathComponent("split", isDirectory: true)
+        try fm.createDirectory(at: split, withIntermediateDirectories: true)
+        _ = try await LivePhotoArchive.stage(provider: separate, index: 1, batchID: nil, inbox: split)
+        let separatelyOffered = try ShareInbox.ingest(from: split, existing: []) { _ in }
+        XCTAssertEqual(separatelyOffered.added.count, 2)
+        XCTAssertEqual(Set(separatelyOffered.added.compactMap { $0.livePart?.id }).count, 1)
         let resources = PHAssetResource.assetResources(for: live)
         _ = try await LivePhotoArchive.stage(resources: resources, index: 1, batchID: nil, inbox: inbox)
         let tasks = try ShareInbox.ingest(from: inbox, existing: []) { _ in }.added
@@ -199,8 +214,10 @@ final class LivePhotoTests: XCTestCase {
                 return tmp
             }, save: { still, clip in
                 guard ci else { return }
-                guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else {
-                    return XCTFail("CI simulator did not grant Photos access")
+                let read = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+                let add = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+                guard read == .authorized, add == .authorized else {
+                    return XCTFail("CI simulator Photos readWrite=\(read.rawValue) addOnly=\(add.rawValue)")
                 }
                 try await LivePhotoRestore.addToLibrary(photo: still, movie: clip)
                 let assets = PHAsset.fetchAssets(with: .image, options: nil)
