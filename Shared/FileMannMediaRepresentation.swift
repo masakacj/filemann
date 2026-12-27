@@ -269,7 +269,7 @@ enum FileMannMediaRepresentation {
         inbox: URL,
         batchID: UUID? = nil,
         originalFilenameHint: String? = nil,
-        jpegReview: ShareJPEGReview? = nil
+        jpegReview: ShareStillReview? = nil
     ) async throws -> URL {
         let name = originalFilenameHint ?? provider.suggestedName
         return try await withProviderFile(provider) { url, identifier in

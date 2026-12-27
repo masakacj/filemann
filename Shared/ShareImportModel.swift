@@ -1,12 +1,46 @@
 import Foundation
 import Combine
+import UIKit
+import ImageIO
 
 struct ShareIssue: Identifiable {
     let id: Int
     let provider: NSItemProvider
     let name: String?
     var reason: String
-    var jpeg: ShareJPEGReview?
+    var still: ShareStillReview?
+    var isLive = false
+
+    /// Previews from the sender are display-only, regardless of representation.
+    func preview(maxPixels: Int) async -> UIImage? {
+        if let url = still?.file,
+           let image = ShareStillReview.preview(at: url, maxPixels: maxPixels) {
+            return UIImage(cgImage: image)
+        }
+        let size = CGSize(width: CGFloat(maxPixels), height: CGFloat(maxPixels))
+        return await withCheckedContinuation { continuation in
+            provider.loadPreviewImage(options: [
+                NSItemProviderPreferredImageSizeKey: NSValue(cgSize: size)
+            ]) { value, _ in
+                let result: UIImage?
+                if let image = value as? UIImage {
+                    result = image.preparingThumbnail(of: size) ?? image
+                } else if let data = value as? Data,
+                          let source = CGImageSourceCreateWithData(data as CFData, nil),
+                          let cg = ShareStillReview.thumbnail(source, maxPixels: maxPixels) {
+                    result = UIImage(cgImage: cg)
+                } else if let url = value as? URL, url.isFileURL,
+                          let cg = try? FileMannMediaRepresentation.coordinatedRead(at: url, {
+                              ShareStillReview.preview(at: $0, maxPixels: maxPixels)
+                          }) {
+                    result = UIImage(cgImage: cg)
+                } else {
+                    result = nil
+                }
+                continuation.resume(returning: result)
+            }
+        }
+    }
 }
 
 @MainActor
@@ -33,7 +67,9 @@ final class ShareImportModel: ObservableObject {
     @Published private(set) var message = ""
 
     var received: Int { providers.count }
-    var pendingJPEGs: Int { issues.filter { $0.jpeg != nil }.count }
+    var pendingStills: Int { issues.filter { $0.still != nil }.count }
+    var pendingJPEGs: Int { issues.filter { $0.still?.signature == .jpeg }.count }
+    var hasLiveIssues: Bool { issues.contains(where: { $0.isLive }) }
 
     init(
         items: [NSExtensionItem],
@@ -55,7 +91,7 @@ final class ShareImportModel: ObservableObject {
         guard phase != .closed else { return }
         phase = .closed
         work?.cancel()
-        issues.forEach { $0.jpeg?.discard() }
+        issues.forEach { $0.still?.discard() }
         issues.removeAll()
         finish(staged > 0)
     }
@@ -74,45 +110,40 @@ final class ShareImportModel: ObservableObject {
                     let index = offset + 1
                     message = "正在读取第 \(index) 项，共 \(received) 项"
                     let provider = item.provider
-                    if LivePhotoArchive.isLive(provider) {
-                        do {
-                            let file = try await LivePhotoArchive.stage(
-                                provider: provider, index: index, batchID: receipt.id, inbox: inbox
-                            )
-                            try Task.checkCancellation()
-                            record(file)
-                            liveCount += 1
-                        } catch {
-                            try Task.checkCancellation()
-                            issues.append(ShareIssue(
-                                id: index, provider: provider, name: item.name,
-                                reason: "实况未成对暂存。\(error.localizedDescription)"
-                            ))
-                        }
-                    } else if FileMannMediaRepresentation.preferredTypeIdentifier(
+                    let live = LivePhotoArchive.isLive(provider)
+                    if !live && FileMannMediaRepresentation.preferredTypeIdentifier(
                         from: provider.registeredTypeIdentifiers
                     ) == nil {
                         issues.append(ShareIssue(id: index, provider: provider, name: item.name,
                                                  reason: "没有可用的图片或视频格式"))
                     } else {
                         do {
-                            let outcome = try await ShareJPEGReview.receive(
+                            let outcome = try await ShareStillReview.receive(
                                 provider, index: index, batchID: receipt.id,
-                                inbox: inbox, filenameHint: item.hint
+                                inbox: inbox, filenameHint: item.hint, isLive: live
                             )
                             try Task.checkCancellation()
                             switch outcome {
-                            case .original(let url): record(url)
-                            case .needsApproval(let jpeg):
+                            case .original(let url):
+                                record(url)
+                                if live { liveCount += 1 }
+                            case .needsApproval(let still):
+                                let format = still.signature == .heic ? "HEIC" : "JPEG"
                                 issues.append(ShareIssue(
-                                    id: index, provider: provider, name: item.name ?? jpeg.name?.value,
-                                    reason: "未取得 HEIC 原件，可保留 JPEG 副本", jpeg: jpeg
+                                    id: index, provider: provider, name: still.name?.value ?? item.name,
+                                    reason: live ? "实况配对未成功，可仅保留 \(format) 静态图。"
+                                                 : "未取得 HEIC 原件，可保留 JPEG 副本。",
+                                    still: still, isLive: live
                                 ))
                             }
                         } catch {
                             try Task.checkCancellation()
-                            issues.append(ShareIssue(id: index, provider: provider, name: item.name,
-                                                     reason: error.localizedDescription))
+                            issues.append(ShareIssue(
+                                id: index, provider: provider, name: item.name,
+                                reason: live ? "实况未成对暂存。\(error.localizedDescription)"
+                                             : error.localizedDescription,
+                                isLive: live
+                            ))
                         }
                     }
                     progress = Double(index) / Double(received)
@@ -134,16 +165,16 @@ final class ShareImportModel: ObservableObject {
     }
 
     // After a partial save, only failed candidates remain eligible for retry.
-    func approveJPEGs() {
-        guard phase == .review, let batch, pendingJPEGs > 0 else { return }
-        let pending = issues.compactMap(\.jpeg)
+    func approveStills() {
+        guard phase == .review, let batch, pendingStills > 0 else { return }
+        let pending = issues.compactMap(\.still)
         phase = .saving
         progress = 0
         work = Task {
             defer { work = nil }
             for (offset, candidate) in pending.enumerated() {
                 guard !Task.isCancelled, candidate.batchID == batch.id else { return }
-                message = "正在保留 JPEG 副本 \(offset + 1)/\(pending.count)"
+                message = "正在保留静态图 \(offset + 1)/\(pending.count)"
                 do {
                     let url = try await candidate.approve(in: inboxDirectory())
                     guard !Task.isCancelled else { return }

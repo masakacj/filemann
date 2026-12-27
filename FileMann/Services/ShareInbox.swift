@@ -104,6 +104,7 @@ enum ShareInbox {
                 task.shareBatchID = metadata?.batchID
                 task.livePart = metadata?.livePart
                 task.isCompatibilityJPEG = metadata?.isCompatibilityJPEG
+                task.isLiveStillOnly = metadata?.isLiveStillOnly
                 task.shareSelectionIndex = metadata?.selectionIndex
                 let pending = metadata?.needsFilenameDecision ??
                     FileMannShareFileNaming.isGeneratedPlaceholderName(name)

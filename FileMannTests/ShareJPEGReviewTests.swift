@@ -43,6 +43,143 @@ final class ShareJPEGReviewTests: XCTestCase {
     }
 
     @MainActor
+    func testLiveShareMissingMovieOffersRealStillBeforePublishing() async throws {
+        let failures = [23, 34, 41, 42, 55, 66, 103, 104, 105, 106]
+        let item = NSExtensionItem()
+        item.attachments = try (1...252).map { index in
+            let live = failures.contains(index)
+            let input = provider(try photo(index), heicName: false, type: live && index % 2 == 1 ? .heic : .jpeg)
+            if live {
+                input.suggestedName = nil
+                input.registerDataRepresentation(
+                    forTypeIdentifier: LivePhotoArchive.identifier, visibility: .all
+                ) { completion in
+                    completion(nil, CocoaError(.fileReadNoSuchFile))
+                    return nil
+                }
+            }
+            return input
+        }
+        let model = ShareImportModel(items: [item], inboxDirectory: { self.inbox }) { _ in }
+        model.start()
+        await model.work?.value
+        XCTAssertEqual(model.phase, .review)
+        XCTAssertEqual(model.staged, 242)
+        XCTAssertEqual(model.liveCount, 0)
+        XCTAssertEqual(model.issues.map(\.id), failures)
+        let first = try ShareInbox.ingest(from: inbox, existing: []) { _ in }
+        XCTAssertEqual(first.missing, failures)
+        XCTAssertEqual(model.pendingJPEGs, 10)
+        XCTAssertEqual(model.pendingStills, 10)
+        XCTAssertTrue(model.hasLiveIssues)
+        for issue in model.issues {
+            let file = try XCTUnwrap(issue.still?.file)
+            let visible = await issue.preview(maxPixels: 96)
+            XCTAssertNotNil(visible)
+            XCTAssertNotNil(issue.still?.details)
+            XCTAssertNotNil(ShareStillReview.preview(at: file, maxPixels: 192))
+            XCTAssertNotNil(ShareStillReview.preview(at: file, maxPixels: 1280))
+            XCTAssertEqual(try Data(contentsOf: file), try Data(contentsOf: root.appendingPathComponent("IMG_\(issue.id).JPG")))
+        }
+        model.approveStills()
+        await model.work?.value
+        let after = try ShareInbox.ingest(from: inbox, existing: first.added) { _ in }
+        XCTAssertEqual(after.added.count, 10)
+        XCTAssertTrue(after.missing.isEmpty)
+        XCTAssertEqual(after.compatibilityIndices, failures)
+        XCTAssertTrue(after.added.allSatisfy { $0.livePart == nil })
+        XCTAssertTrue(after.added.allSatisfy { $0.isLiveStillOnly == true })
+        XCTAssertEqual(model.staged, 252)
+        XCTAssertEqual(model.liveCount, 0)
+    }
+
+    @MainActor
+    func testLiveShareRetryKeepsHEICInsteadOfFirstJPEGAndRequiresConsent() async throws {
+        // A synthetic 64 x 64 RGB field encoded with libheif. Some simulators
+        // can read HEIC but do not expose a hardware encoder.
+        let bytes = try XCTUnwrap(Data(base64Encoded: """
+        AAAAHGZ0eXBoZWljAAAAAG1pZjFoZWljbWlhZgAAAVZtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0
+        AAAAAAAAAAAAAAAAAAAAACJpbG9jAAAAAERAAAEAAQAAAAABegABAAAAAAAAABwAAAAjaWluZgAAAAAA
+        AQAAABVpbmZlAgAAAAABAABodmMxAAAAAA5waXRtAAAAAAABAAAA1mlwcnAAAAC3aXBjbwAAAHhodmND
+        AQNwAAAAkAAAAAAAHvAA/P34+AAADwNgAAEAGEABDAH//wNwAAADAJAAAAMAAAMAHroCQGEAAQArQgEB
+        A3AAAAMAkAAAAwAAAwAeoCCBBZbqSSmubgIaDAgAAAMAyAAAAwAIQGIAAQAHRAHBcrAiQAAAABNjb2xy
+        bmNseAABAA0ABoAAAAAUaXNwZQAAAAAAAABAAAAAQAAAABBwaXhpAAAAAAMICAgAAAAXaXBtYQAAAAAAAA
+        ABAAEEgQIDBAAAACRtZGF0AAAAGCgBrxOA5qhw07/8BlFf7rWr/sXqtJ5v3w==
+        """, options: .ignoreUnknownCharacters))
+        let jpg = try photo(55)
+        let heic = root.appendingPathComponent("IMG_55.HEIC")
+        try bytes.write(to: heic)
+        let input = NSItemProvider()
+        input.suggestedName = heic.lastPathComponent
+        input.registerDataRepresentation(forTypeIdentifier: LivePhotoArchive.identifier, visibility: .all) {
+            $0(nil, CocoaError(.fileReadNoSuchFile))
+            return nil
+        }
+        var attempts = 0
+        input.registerFileRepresentation(
+            forTypeIdentifier: UTType.heic.identifier, fileOptions: [.openInPlace], visibility: .all
+        ) { completion in
+            attempts += 1
+            completion(attempts == 1 ? jpg : heic, true, nil)
+            return nil
+        }
+        let item = NSExtensionItem()
+        item.attachments = [input]
+        let model = ShareImportModel(items: [item], inboxDirectory: { self.inbox }) { _ in }
+        model.start()
+        await model.work?.value
+        XCTAssertEqual(model.pendingStills, 1)
+        XCTAssertEqual(model.pendingJPEGs, 0)
+        XCTAssertEqual(model.staged, 0)
+        XCTAssertEqual(model.issues.first?.still?.details, "64 × 64")
+        let file = try XCTUnwrap(model.issues.first?.still?.file)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertTrue(try ShareInbox.ingest(from: inbox, existing: []) { _ in }.added.isEmpty)
+        model.approveStills()
+        await model.work?.value
+        let after = try ShareInbox.ingest(from: inbox, existing: []) { _ in }
+        XCTAssertEqual(after.added.count, 1)
+        XCTAssertEqual(after.added.first?.remoteFileName, "IMG_55.HEIC")
+        XCTAssertTrue(after.compatibilityIndices.isEmpty)
+        XCTAssertEqual(after.added.first?.isLiveStillOnly, true)
+        XCTAssertEqual(after.livePhotos, 0)
+        XCTAssertFalse(fm.fileExists(atPath: file.path))
+    }
+
+    @MainActor
+    func testLiveSharePreviewDataOrURLNeverBecomesAnArchiveFile() async throws {
+        let url = try photo(23)
+        let bytes = try Data(contentsOf: url)
+        let item = NSExtensionItem()
+        item.attachments = [true, false].map { useURL in
+            let sender = NSItemProvider()
+            sender.registerDataRepresentation(forTypeIdentifier: LivePhotoArchive.identifier, visibility: .all) {
+                $0(nil, CocoaError(.fileReadNoSuchFile))
+                return nil
+            }
+            sender.previewImageHandler = { completion, _, _ in
+                if useURL { completion?(url as NSURL, nil) }
+                else { completion?(bytes as NSData, nil) }
+            }
+            return sender
+        }
+        let model = ShareImportModel(items: [item], inboxDirectory: { self.inbox }) { _ in }
+        model.start()
+        await model.work?.value
+        XCTAssertEqual(model.issues.count, 2)
+        XCTAssertTrue(model.hasLiveIssues)
+        for issue in model.issues {
+            let image = await issue.preview(maxPixels: 48)
+            XCTAssertNotNil(image)
+            XCTAssertNil(issue.still)
+        }
+        model.approveStills()
+        XCTAssertEqual(model.pendingStills, 0)
+        model.close()
+        XCTAssertTrue(try ShareInbox.ingest(from: inbox, existing: []) { _ in }.added.isEmpty)
+    }
+
+    @MainActor
     func testLargeBatchWaitsForOneDecisionAndPublishesOnlyApprovedJPEGs() async throws {
         let problemIndices = Array(stride(from: 10, through: 235, by: 25))
         let item = NSExtensionItem()
@@ -69,15 +206,15 @@ final class ShareJPEGReviewTests: XCTestCase {
         XCTAssertEqual(before.added.count, 237)
         XCTAssertTrue(before.compatibilityIndices.isEmpty)
         let previews = try model.issues.map { issue in
-            let url = try XCTUnwrap(issue.jpeg?.file)
+            let url = try XCTUnwrap(issue.still?.file)
             XCTAssertFalse(url.path.hasPrefix(inbox.path))
             XCTAssertEqual(try Data(contentsOf: url), originals[issue.id])
-            let image = try XCTUnwrap(ShareJPEGReview.preview(at: url, maxPixels: 48))
+            let image = try XCTUnwrap(ShareStillReview.preview(at: url, maxPixels: 48))
             XCTAssertLessThanOrEqual(max(image.width, image.height), 48)
             return url
         }
-        model.approveJPEGs()
-        model.approveJPEGs()
+        model.approveStills()
+        model.approveStills()
         await model.work?.value
         XCTAssertEqual(results, [true])
         XCTAssertEqual(model.staged, 247)
@@ -115,7 +252,7 @@ final class ShareJPEGReviewTests: XCTestCase {
         await model.work?.value
         XCTAssertEqual(model.issues.map(\.id), [2, 3])
         XCTAssertEqual(model.pendingJPEGs, 1)
-        let privateURL = try XCTUnwrap(model.issues.first?.jpeg?.file)
+        let privateURL = try XCTUnwrap(model.issues.first?.still?.file)
         model.close()
         XCTAssertFalse(fm.fileExists(atPath: privateURL.path))
         let result = try ShareInbox.ingest(from: inbox, existing: []) { _ in }
@@ -137,12 +274,12 @@ final class ShareJPEGReviewTests: XCTestCase {
         XCTAssertEqual(model.pendingJPEGs, 1)
         XCTAssertEqual(model.staged, 0)
         fail = true
-        model.approveJPEGs()
+        model.approveStills()
         await model.work?.value
         XCTAssertEqual(model.phase, .review)
         XCTAssertEqual(model.pendingJPEGs, 1)
         fail = false
-        model.approveJPEGs()
+        model.approveStills()
         await model.work?.value
         XCTAssertEqual(model.staged, 1)
         XCTAssertEqual(model.phase, .closed)
@@ -166,7 +303,7 @@ final class ShareJPEGReviewTests: XCTestCase {
             return nil
         }
         let batch = try ShareBatch.begin(received: 1, in: inbox)
-        let outcome = try await ShareJPEGReview.receive(
+        let outcome = try await ShareStillReview.receive(
             sender, index: 1, batchID: batch.id, inbox: inbox, filenameHint: nil
         )
         guard case .needsApproval(let candidate) = outcome else {
@@ -195,7 +332,7 @@ final class ShareJPEGReviewTests: XCTestCase {
             return nil
         }
         let batch = try ShareBatch.begin(received: 1, in: inbox)
-        let outcome = try await ShareJPEGReview.receive(
+        let outcome = try await ShareStillReview.receive(
             sender, index: 1, batchID: batch.id, inbox: inbox, filenameHint: nil
         )
         guard case .original(let file) = outcome else { return XCTFail("Original was available") }

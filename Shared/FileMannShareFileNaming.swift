@@ -134,6 +134,7 @@ enum FileMannShareFileNaming {
         var byteCount: Int64? = nil
         var originalName: String? = nil
         var isCompatibilityJPEG: Bool? = nil
+        var isLiveStillOnly: Bool? = nil
         var livePart: LivePhotoPart? = nil
     }
 
@@ -314,7 +315,7 @@ enum FileMannShareFileNaming {
         typeIdentifier: String,
         selectionIndex: Int,
         batchID: UUID? = nil,
-        jpegReview: ShareJPEGReview? = nil,
+        jpegReview: ShareStillReview? = nil,
         livePart: LivePhotoPart? = nil,
         in inbox: URL
     ) throws -> URL {
@@ -372,17 +373,18 @@ enum FileMannShareFileNaming {
         )
     }
 
-    static func publishApprovedJPEG(
-        from source: URL, name: ResolvedShareName?, selectionIndex: Int,
-        batchID: UUID, in inbox: URL
+    static func publishApprovedStill(
+        from source: URL, name: ResolvedShareName?,
+        signature: FileMannMediaRepresentation.FileSignature, isLiveStill: Bool,
+        selectionIndex: Int, batchID: UUID, in inbox: URL
     ) throws -> URL {
-        guard try FileMannMediaRepresentation.fileSignature(at: source) == .jpeg else {
+        guard signature == .jpeg || (isLiveStill && signature == .heic),
+              try FileMannMediaRepresentation.fileSignature(at: source) == signature else {
             throw FileMannMediaRepresentation.RepresentationError.missingMedia
         }
-        let filename = name?.value ?? temporaryPlaceholder(
-            for: UTType.jpeg.identifier, actualFormat: .jpeg
-        )
-        guard ["jpg", "jpeg"].contains((filename as NSString).pathExtension.lowercased()) else {
+        let type = signature == .heic ? UTType.heic.identifier : UTType.jpeg.identifier
+        let filename = name?.value ?? temporaryPlaceholder(for: type, actualFormat: signature)
+        guard hasMatchingFormat(filename, typeIdentifier: type, signature: signature) else {
             throw NameError.invalidOriginalFilename
         }
         return try copyCoordinatedFile(
@@ -390,7 +392,8 @@ enum FileMannShareFileNaming {
             metadata: StagedMetadata(
                 selectionIndex: selectionIndex, needsFilenameDecision: name == nil,
                 inferredExtension: name?.inferredExtension, batchID: batchID,
-                isCompatibilityJPEG: true
+                isCompatibilityJPEG: signature == .jpeg ? true : nil,
+                isLiveStillOnly: isLiveStill ? true : nil
             )
         )
     }

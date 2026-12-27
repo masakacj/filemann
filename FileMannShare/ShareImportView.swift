@@ -40,13 +40,16 @@ struct ShareImportView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(20)
-        .interactiveDismissDisabled(model.phase == .reading || model.phase == .saving || model.pendingJPEGs > 0)
+        .interactiveDismissDisabled(model.phase == .reading || model.phase == .saving || model.pendingStills > 0)
         .sheet(item: $selected) { issue in
             NavigationStack {
                 VStack(spacing: 12) {
                     IssueImage(issue: issue, enlarged: true)
                     if let name = issue.name {
                         Text(name).font(.headline).textSelection(.enabled)
+                    }
+                    if let details = issue.still?.details {
+                        Text(details).font(.caption).foregroundStyle(.secondary)
                     }
                     Text(issue.reason).font(.callout).foregroundStyle(.secondary)
                 }
@@ -71,13 +74,22 @@ struct ShareImportView: View {
                     if model.unnamed > 0 {
                         Text("已暂存的项目中有 \(model.unnamed) 项待确认文件名。")
                     }
-                    if model.pendingJPEGs > 0 {
-                        Text("原件重试后仍有 \(model.pendingJPEGs) 项只能取到 JPEG。兼容副本可能损失画质或拍摄信息，不能单独恢复实况。")
+                    if model.pendingStills > 0 {
+                        let heic = model.pendingStills - model.pendingJPEGs
+                        if heic > 0 {
+                            Text("重试后有 \(heic) 份 HEIC 和 \(model.pendingJPEGs) 份 JPEG 静态图可保留。")
+                        } else {
+                            Text("重试后有 \(model.pendingJPEGs) 份 JPEG 副本可保留，画质或拍摄信息可能有变化。")
+                        }
                     }
-                    if model.issues.count > model.pendingJPEGs {
-                        Text("有 \(model.issues.count - model.pendingJPEGs) 项没有可保留的副本，需重新选择。")
+                    if model.issues.count > model.pendingStills {
+                        Text("还有 \(model.issues.count - model.pendingStills) 项没有可保留的文件，需重新选择。")
                     }
-                    Text("点按查看大图。需要原件时，可在「照片 → 分享 → 选项 → 格式」选择「当前」后仅补选缺项。")
+                    if model.hasLiveIssues {
+                        Text("仅保留静态图会缺少动态和声音。要保留完整实况，请在 FileMann「传输 → 从相册导入实况原件」补选。")
+                            .font(.footnote).foregroundStyle(.orange)
+                    }
+                    Text("点按查看大图。可在「照片 → 分享 → 选项 → 格式」选择「当前」后补选缺项。")
                         .font(.footnote).foregroundStyle(.secondary)
                     ForEach(model.issues) { issue in
                         Divider()
@@ -91,6 +103,9 @@ struct ShareImportView: View {
                                     if let name = issue.name {
                                         Text(name).font(.caption).lineLimit(2)
                                     }
+                                    if let details = issue.still?.details {
+                                        Text(details).font(.caption).foregroundStyle(.secondary)
+                                    }
                                     Text(issue.reason).font(.footnote)
                                         .foregroundStyle(.secondary).multilineTextAlignment(.leading)
                                 }
@@ -102,9 +117,11 @@ struct ShareImportView: View {
                 }
             }
             Divider()
-            if model.pendingJPEGs > 0 {
-                Button { model.approveJPEGs() } label: {
-                    Text("保留这 \(model.pendingJPEGs) 份 JPEG 副本")
+            if model.pendingStills > 0 {
+                Button { model.approveStills() } label: {
+                    Text(model.pendingStills == model.pendingJPEGs
+                        ? "保留这 \(model.pendingJPEGs) 份 JPEG 副本"
+                        : "保留这 \(model.pendingStills) 份静态图")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent).controlSize(.large)
@@ -142,25 +159,12 @@ private struct IssueImage: View {
             }
         }
         .task(id: issue.id) {
-            let pixels = enlarged ? 1280 : 192
-            if let file = issue.jpeg?.file {
-                let thumb = await Task.detached(priority: .userInitiated) {
-                    ShareJPEGReview.preview(at: file, maxPixels: pixels)
-                }.value
-                if let thumb { image = UIImage(cgImage: thumb) }
-                loading = false
-            } else {
-                let size = CGSize(width: CGFloat(pixels), height: CGFloat(pixels))
-                issue.provider.loadPreviewImage(options: [
-                    NSItemProviderPreferredImageSizeKey: NSValue(cgSize: size)
-                ]) { value, _ in
-                    let thumb = (value as? UIImage)?.preparingThumbnail(of: size)
-                    DispatchQueue.main.async {
-                        image = thumb
-                        loading = false
-                    }
-                }
-            }
+            loading = true
+            image = nil
+            let thumbnail = await issue.preview(maxPixels: enlarged ? 1280 : 192)
+            guard !Task.isCancelled else { return }
+            image = thumbnail
+            loading = false
         }
     }
 }

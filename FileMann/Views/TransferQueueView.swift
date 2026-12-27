@@ -277,8 +277,10 @@ struct TransferQueueView: View {
                                       systemImage: "livephoto")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
-                            if task.isCompatibilityJPEG == true {
-                                Label("JPEG 兼容副本" + (task.shareSelectionIndex.map {
+                            if task.isCompatibilityJPEG == true || task.isLiveStillOnly == true {
+                                let format = task.isCompatibilityJPEG == true ? "JPEG 兼容副本" : "HEIC"
+                                let suffix = task.isLiveStillOnly == true ? " · 仅静态图，无配对 MOV" : ""
+                                Label(format + suffix + (task.shareSelectionIndex.map {
                                     " · 分享第 \($0) 项"
                                 } ?? ""), systemImage: "photo.on.rectangle")
                                 .font(.caption)
