@@ -27,6 +27,7 @@ final class ShareImportModel: ObservableObject {
     @Published private(set) var phase = Phase.ready
     @Published private(set) var issues: [ShareIssue] = []
     @Published private(set) var staged = 0
+    @Published private(set) var liveCount = 0
     @Published private(set) var unnamed = 0
     @Published private(set) var progress = 0.0
     @Published private(set) var message = ""
@@ -73,7 +74,22 @@ final class ShareImportModel: ObservableObject {
                     let index = offset + 1
                     message = "正在读取第 \(index) 项，共 \(received) 项"
                     let provider = item.provider
-                    if FileMannMediaRepresentation.preferredTypeIdentifier(
+                    if LivePhotoArchive.isLive(provider) {
+                        do {
+                            let file = try await LivePhotoArchive.stage(
+                                provider: provider, index: index, batchID: receipt.id, inbox: inbox
+                            )
+                            try Task.checkCancellation()
+                            record(file)
+                            liveCount += 1
+                        } catch {
+                            try Task.checkCancellation()
+                            issues.append(ShareIssue(
+                                id: index, provider: provider, name: item.name,
+                                reason: "实况未成对暂存。\(error.localizedDescription)"
+                            ))
+                        }
+                    } else if FileMannMediaRepresentation.preferredTypeIdentifier(
                         from: provider.registeredTypeIdentifiers
                     ) == nil {
                         issues.append(ShareIssue(id: index, provider: provider, name: item.name,

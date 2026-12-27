@@ -34,8 +34,13 @@ enum FileMannMediaRepresentation {
     static func preferredTypeIdentifier(
         from registered: [String]
     ) -> String? {
+        let isLive = registered.contains(LivePhotoArchive.identifier)
         let supported = registered.filter { identifier in
             guard let type = UTType(identifier) else { return false }
+            if isLive {
+                // Neither the Live Photo container nor its paired movie is a still.
+                return identifier != LivePhotoArchive.identifier && type.conforms(to: .image)
+            }
             return type.conforms(to: .image) ||
                 type.conforms(to: .movie) ||
                 type.conforms(to: .video)

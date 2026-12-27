@@ -459,6 +459,17 @@ final class FileMannShareGroupTests: XCTestCase {
         ))
     }
 
+    func testLivePhotoStillFallbackCannotSelectPairedMovieOrLiveContainer() {
+        let movie = UTType.quickTimeMovie.identifier
+        let jpeg = UTType.jpeg.identifier
+        let live = "com.apple.live-photo"
+        for types in [[movie, live, jpeg], [live, movie, jpeg], [jpeg, live, movie]] {
+            XCTAssertEqual(FileMannMediaRepresentation.preferredTypeIdentifier(from: types), jpeg)
+        }
+        XCTAssertNil(FileMannMediaRepresentation.preferredTypeIdentifier(from: [live, movie]))
+        XCTAssertEqual(FileMannMediaRepresentation.preferredTypeIdentifier(from: [movie]), movie)
+    }
+
     private func fileTypeBox(major: String, compatible: [String]) -> Data {
         let size = 16 + compatible.count * 4
         var bytes: [UInt8] = [UInt8((size >> 24) & 255),

@@ -12,6 +12,8 @@ struct ShareImportView: View {
                 Text("iOS 已交付 \(model.received) 项，请核对选择数量。")
                 Text("优先读取原格式。若只能取得 JPEG 副本，会先让你预览并决定是否保留。")
                     .foregroundStyle(.secondary)
+                Text("实况需要原图和配对 MOV。若系统只分享了静态图，请用「传输 → 从相册导入实况原件」。")
+                    .font(.footnote).foregroundStyle(.secondary)
                 if !model.message.isEmpty {
                     Text(model.message).foregroundStyle(.orange)
                 }
@@ -27,6 +29,9 @@ struct ShareImportView: View {
                 ProgressView(value: model.progress)
                 Text("已暂存 \(model.staged)/\(model.received) 项")
                     .font(.subheadline).foregroundStyle(.secondary)
+                if model.liveCount > 0 {
+                    Text("含 \(model.liveCount) 组实况原件").font(.subheadline)
+                }
                 Spacer(minLength: 0)
                 if model.phase == .reading {
                     Button("停止并保留已暂存项目") { model.close() }
@@ -67,7 +72,7 @@ struct ShareImportView: View {
                         Text("已暂存的项目中有 \(model.unnamed) 项待确认文件名。")
                     }
                     if model.pendingJPEGs > 0 {
-                        Text("原件重试后仍有 \(model.pendingJPEGs) 项只能取到 JPEG。兼容副本可能损失画质或拍摄信息。")
+                        Text("原件重试后仍有 \(model.pendingJPEGs) 项只能取到 JPEG。兼容副本可能损失画质或拍摄信息，不能单独恢复实况。")
                     }
                     if model.issues.count > model.pendingJPEGs {
                         Text("有 \(model.issues.count - model.pendingJPEGs) 项没有可保留的副本，需重新选择。")

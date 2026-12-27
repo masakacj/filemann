@@ -4,6 +4,7 @@ import UIKit
 
 struct RemoteImageViewerView: View {
     let entry: RemoteMediaEntry
+    let movies: [RemoteMediaEntry]
     let settings: SMBSettings
     let password: String
     let baseURLString: String
@@ -14,6 +15,7 @@ struct RemoteImageViewerView: View {
     @State private var image: UIImage?
     @State private var isLoadingOriginal = true
     @State private var errorMessage: String?
+    @State private var showRestore = false
 
     var body: some View {
         ZStack {
@@ -50,7 +52,12 @@ struct RemoteImageViewerView: View {
 
                     Spacer()
 
-                    if isLoadingOriginal,
+                    if LivePhotoRestore.isStill(entry) {
+                        Button { showRestore = true } label: {
+                            Label("恢复实况", systemImage: "livephoto")
+                                .font(.subheadline).fixedSize().frame(minHeight: 44)
+                        }.accessibilityIdentifier("restore-nas-live-photo")
+                    } else if isLoadingOriginal,
                        image != nil {
                         ProgressView()
                             .controlSize(.small)
@@ -70,6 +77,12 @@ struct RemoteImageViewerView: View {
         }
         .task {
             await load()
+        }
+        .sheet(isPresented: $showRestore) {
+            LivePhotoRestoreView(
+                photo: entry, movies: movies, settings: settings, password: password,
+                baseURL: baseURLString
+            )
         }
     }
 

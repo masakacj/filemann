@@ -9,11 +9,15 @@ enum ShareInbox {
         var received = 0
         var missing: [Int] = []
         var compatibilityIndices: [Int] = []
+        var livePhotos = 0
 
         var summary: String? {
             var lines: [String] = []
             if received > 0 {
                 lines.append("最近一次系统分享：iOS 交付 \(received) 项，当前队列中有 \(received - missing.count) 项。")
+            }
+            if livePhotos > 0 {
+                lines.append("含 \(livePhotos) 张实况照片，每张对应静态图和 MOV 两个传输任务。")
             }
             if !compatibilityIndices.isEmpty {
                 let indices = compatibilityIndices.prefix(20).map(String.init).joined(separator: "、")
@@ -98,6 +102,7 @@ enum ShareInbox {
                 )
                 task.isShareStaging = true
                 task.shareBatchID = metadata?.batchID
+                task.livePart = metadata?.livePart
                 task.isCompatibilityJPEG = metadata?.isCompatibilityJPEG
                 task.shareSelectionIndex = metadata?.selectionIndex
                 let pending = metadata?.needsFilenameDecision ??
@@ -109,11 +114,24 @@ enum ShareInbox {
                 result.unreadable += 1
             }
         }
+        // A scan can run between the two publications. Commit both
+        // members in a single queue transaction, or neither.
+        let pairs = completePairs(in: result.added)
+        let stagedCount = result.added.count
+        result.added.removeAll { task in
+            guard let part = task.livePart else { return false }
+            return !pairs.contains(part.id)
+        }
+        result.unreadable += stagedCount - result.added.count
         let queue = existing + result.added
         if !result.added.isEmpty { try persist(queue) }
         if let batch, (1...1024).contains(batch.received) {
-            let delivered = Set(queue.compactMap {
-                $0.shareBatchID == batch.id ? $0.shareSelectionIndex : nil
+            let current = queue.filter { $0.shareBatchID == batch.id }
+            let complete = completePairs(in: current)
+            result.livePhotos = complete.count
+            let delivered = Set(current.compactMap { task -> Int? in
+                if let part = task.livePart, !complete.contains(part.id) { return nil }
+                return task.shareSelectionIndex
             })
             result.received = batch.received
             result.missing = (1...batch.received).filter { !delivered.contains($0) }
@@ -123,6 +141,20 @@ enum ShareInbox {
             }.sorted()
         }
         return result
+    }
+
+    private static func completePairs(in tasks: [ArchiveTask]) -> Set<UUID> {
+        var groups: [UUID: [ArchiveTask]] = [:]
+        for task in tasks {
+            if let part = task.livePart { groups[part.id, default: []].append(task) }
+        }
+        return Set(groups.compactMap { id, members in
+            guard members.count == 2,
+                  members[0].shareBatchID == members[1].shareBatchID,
+                  members[0].shareSelectionIndex == members[1].shareSelectionIndex,
+                  members[0].livePart?.role != members[1].livePart?.role else { return nil }
+            return id
+        })
     }
 
     static func reserveName(_ original: String, in names: inout Set<String>) -> String {

@@ -9,12 +9,14 @@ import UniformTypeIdentifiers
 /// of automatically generating a compatibility JPEG. No full photo library
 /// authorization is required to choose individual assets.
 struct OriginalPhotosPicker: UIViewControllerRepresentable {
+    let liveOnly: Bool
     let onProgress: (Int, Int) -> Void
     let onBatchStaged: () -> Void
     let onFinish: (Int, Int, [String]) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
+            liveOnly: liveOnly,
             onProgress: onProgress,
             onBatchStaged: onBatchStaged,
             onFinish: onFinish
@@ -27,7 +29,7 @@ struct OriginalPhotosPicker: UIViewControllerRepresentable {
         var config = PHPickerConfiguration(
             photoLibrary: PHPhotoLibrary.shared()
         )
-        config.filter = .any(of: [.images, .videos])
+        config.filter = liveOnly ? .livePhotos : .any(of: [.images, .videos])
         config.selectionLimit = 0
         config.selection = .ordered
         config.preferredAssetRepresentationMode = .current
@@ -43,15 +45,18 @@ struct OriginalPhotosPicker: UIViewControllerRepresentable {
     ) {}
 
     final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        let liveOnly: Bool
         let onProgress: (Int, Int) -> Void
         let onBatchStaged: () -> Void
         let onFinish: (Int, Int, [String]) -> Void
 
         init(
+            liveOnly: Bool,
             onProgress: @escaping (Int, Int) -> Void,
             onBatchStaged: @escaping () -> Void,
             onFinish: @escaping (Int, Int, [String]) -> Void
         ) {
+            self.liveOnly = liveOnly
             self.onProgress = onProgress
             self.onBatchStaged = onBatchStaged
             self.onFinish = onFinish
@@ -84,18 +89,23 @@ struct OriginalPhotosPicker: UIViewControllerRepresentable {
                     for (index, result) in results.enumerated() {
                         onProgress(index + 1, results.count)
                         do {
-                            // When the user has already granted PhotoKit
-                            // access, use the asset's real originalFilename.
-                            // PHPicker itself remains usable without access.
-                            let originalName = originalFilenameIfAccessible(
-                                for: result
-                            )
-                            _ = try await FileMannMediaRepresentation.stageProvider(
-                                result.itemProvider,
-                                selectionIndex: index + 1,
-                                inbox: inbox,
-                                originalFilenameHint: originalName
-                            )
+                            if let asset = PhotoAssetFilenameResolver.accessibleAsset(result.assetIdentifier),
+                               asset.mediaSubtypes.contains(.photoLive) {
+                                _ = try await LivePhotoArchive.stage(
+                                    resources: PHAssetResource.assetResources(for: asset),
+                                    index: index + 1, batchID: nil, inbox: inbox
+                                )
+                            } else if liveOnly || LivePhotoArchive.isLive(result.itemProvider) {
+                                _ = try await LivePhotoArchive.stage(
+                                    provider: result.itemProvider, index: index + 1,
+                                    batchID: nil, inbox: inbox
+                                )
+                            } else {
+                                _ = try await FileMannMediaRepresentation.stageProvider(
+                                    result.itemProvider, selectionIndex: index + 1, inbox: inbox,
+                                    originalFilenameHint: originalFilenameIfAccessible(for: result)
+                                )
+                            }
                             imported += 1
                             if imported % 20 == 0 {
                                 onBatchStaged()

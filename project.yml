@@ -34,7 +34,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.masakacj.filemann
         CODE_SIGN_ENTITLEMENTS: FileMann/FileMann.entitlements
-        MARKETING_VERSION: 1.3.2
+        MARKETING_VERSION: 1.3.3
         CURRENT_PROJECT_VERSION: 1
         SWIFT_VERSION: 5.0
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -49,6 +49,7 @@ targets:
         UILaunchScreen: {}
         UIUserInterfaceStyle: Dark
         NSLocalNetworkUsageDescription: "FileMann 需要访问局域网中的 QNAP WebDAV / SMB NAS 以归档文件。"
+        NSPhotoLibraryAddUsageDescription: "将你确认的静态原图与配对视频作为一张实况照片添加到相册。"
         NSPhotoLibraryUsageDescription: "FileMann 可读取你选择的相册文件并归档到 NAS，无需长期保存额外副本。"
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
@@ -86,6 +87,7 @@ targets:
       - path: Shared/FileMannMediaRepresentation.swift
       - path: Shared/ShareJPEGReview.swift
       - path: Shared/ShareImportModel.swift
+      - path: Shared/LivePhotoArchive.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.masakacj.filemann.share
@@ -99,7 +101,7 @@ targets:
       path: FileMannShare/Info.plist
       properties:
         CFBundleDisplayName: "传送到 FileMann"
-        CFBundleShortVersionString: "1.3.2"
+        CFBundleShortVersionString: "1.3.3"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services
