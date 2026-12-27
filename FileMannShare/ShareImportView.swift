@@ -12,7 +12,7 @@ struct ShareImportView: View {
                 Text("iOS 已交付 \(model.received) 项，请核对选择数量。")
                 Text("优先读取原格式。若只能取得 JPEG 副本，会先让你预览并决定是否保留。")
                     .foregroundStyle(.secondary)
-                Text("实况需要原图和配对 MOV。若系统只分享了静态图，请用「传输 → 从相册导入实况原件」。")
+                Text("实况需要原图和配对 MOV。已识别的实况缺件时，可以交给 FileMann 从相册补全。")
                     .font(.footnote).foregroundStyle(.secondary)
                 if !model.message.isEmpty {
                     Text(model.message).foregroundStyle(.orange)
@@ -40,7 +40,7 @@ struct ShareImportView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(20)
-        .interactiveDismissDisabled(model.phase == .reading || model.phase == .saving || model.pendingStills > 0)
+        .interactiveDismissDisabled(model.phase == .reading || model.phase == .saving || model.pendingStills > 0 || model.hasLiveIssues)
         .sheet(item: $selected) { issue in
             NavigationStack {
                 VStack(spacing: 12) {
@@ -67,10 +67,14 @@ struct ShareImportView: View {
 
     private var review: some View {
         Group {
-            Text("已暂存 \(model.staged)/\(model.received) 项 · 未暂存 \(model.issues.count) 项")
+            Text("已暂存 \(model.staged)/\(model.received) 项 · 待处理 \(model.issues.count) 项")
                 .font(.headline).monospacedDigit()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
+                    if !model.message.isEmpty { Text(model.message).foregroundStyle(.red) }
+                    if model.deferredCount > 0 {
+                        Text("\(model.deferredCount) 张已转交，请打开 FileMann「传输 → 待补全实况」。")
+                    }
                     if model.unnamed > 0 {
                         Text("已暂存的项目中有 \(model.unnamed) 项待确认文件名。")
                     }
@@ -86,7 +90,7 @@ struct ShareImportView: View {
                         Text("还有 \(model.issues.count - model.pendingStills) 项没有可保留的文件，需重新选择。")
                     }
                     if model.hasLiveIssues {
-                        Text("仅保留静态图会缺少动态和声音。要保留完整实况，请在 FileMann「传输 → 从相册导入实况原件」补选。")
+                        Text("转交后请打开 FileMann「传输 → 待补全实况」。仅记录序号、可用标识和小图等定位信息。选择只留静态图会缺少动态和声音。")
                             .font(.footnote).foregroundStyle(.orange)
                     }
                     Text("点按查看大图。可在「照片 → 分享 → 选项 → 格式」选择「当前」后补选缺项。")
@@ -117,6 +121,13 @@ struct ShareImportView: View {
                 }
             }
             Divider()
+            if model.hasLiveIssues {
+                Button { model.handOffLivePhotos() } label: {
+                    Label("转交 FileMann 补全 \(model.liveIssueCount) 张实况", systemImage: "livephoto")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent).controlSize(.large)
+            }
             if model.pendingStills > 0 {
                 Button { model.approveStills() } label: {
                     Text(model.pendingStills == model.pendingJPEGs
@@ -124,12 +135,13 @@ struct ShareImportView: View {
                         : "保留这 \(model.pendingStills) 份静态图")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent).controlSize(.large)
+                .buttonStyle(.bordered).controlSize(.large)
             }
             Button {
                 model.close()
             } label: {
-                Text(model.staged > 0 ? "完成，仅保留已暂存的 \(model.staged) 项" : "关闭，不保留副本")
+                Text(model.deferredCount > 0 ? "完成，保留已暂存和已转交的项目" :
+                    (model.staged > 0 ? "完成，仅保留已暂存的 \(model.staged) 项" : "关闭，不保留副本"))
                     .frame(maxWidth: .infinity)
             }.buttonStyle(.bordered)
         }

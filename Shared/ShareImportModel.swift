@@ -10,6 +10,7 @@ struct ShareIssue: Identifiable {
     var reason: String
     var still: ShareStillReview?
     var isLive = false
+    var assetID: String?
 
     /// Previews from the sender are display-only, regardless of representation.
     func preview(maxPixels: Int) async -> UIImage? {
@@ -62,6 +63,7 @@ final class ShareImportModel: ObservableObject {
     @Published private(set) var issues: [ShareIssue] = []
     @Published private(set) var staged = 0
     @Published private(set) var liveCount = 0
+    @Published private(set) var deferredCount = 0
     @Published private(set) var unnamed = 0
     @Published private(set) var progress = 0.0
     @Published private(set) var message = ""
@@ -70,6 +72,7 @@ final class ShareImportModel: ObservableObject {
     var pendingStills: Int { issues.filter { $0.still != nil }.count }
     var pendingJPEGs: Int { issues.filter { $0.still?.signature == .jpeg }.count }
     var hasLiveIssues: Bool { issues.contains(where: { $0.isLive }) }
+    var liveIssueCount: Int { issues.filter(\.isLive).count }
 
     init(
         items: [NSExtensionItem],
@@ -93,7 +96,7 @@ final class ShareImportModel: ObservableObject {
         work?.cancel()
         issues.forEach { $0.still?.discard() }
         issues.removeAll()
-        finish(staged > 0)
+        finish(staged > 0 || deferredCount > 0)
     }
 
     func start() {
@@ -111,6 +114,7 @@ final class ShareImportModel: ObservableObject {
                     message = "正在读取第 \(index) 项，共 \(received) 项"
                     let provider = item.provider
                     let live = LivePhotoArchive.isLive(provider)
+                    let source = LivePhotoArchive.Source()
                     if !live && FileMannMediaRepresentation.preferredTypeIdentifier(
                         from: provider.registeredTypeIdentifiers
                     ) == nil {
@@ -120,7 +124,7 @@ final class ShareImportModel: ObservableObject {
                         do {
                             let outcome = try await ShareStillReview.receive(
                                 provider, index: index, batchID: receipt.id,
-                                inbox: inbox, filenameHint: item.hint, isLive: live
+                                inbox: inbox, filenameHint: item.hint, isLive: live, source: source
                             )
                             try Task.checkCancellation()
                             switch outcome {
@@ -133,7 +137,7 @@ final class ShareImportModel: ObservableObject {
                                     id: index, provider: provider, name: still.name?.value ?? item.name,
                                     reason: live ? "实况配对未成功，可仅保留 \(format) 静态图。"
                                                  : "未取得 HEIC 原件，可保留 JPEG 副本。",
-                                    still: still, isLive: live
+                                    still: still, isLive: live, assetID: source.assetID
                                 ))
                             }
                         } catch {
@@ -142,12 +146,13 @@ final class ShareImportModel: ObservableObject {
                                 id: index, provider: provider, name: item.name,
                                 reason: live ? "实况未成对暂存。\(error.localizedDescription)"
                                              : error.localizedDescription,
-                                isLive: live
+                                isLive: live, assetID: source.assetID
                             ))
                         }
                     }
                     progress = Double(index) / Double(received)
                 }
+                message = ""
                 if issues.isEmpty { close() } else { phase = .review }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -164,10 +169,50 @@ final class ShareImportModel: ObservableObject {
         }
     }
 
+    /// Recovery and retaining a standalone still are separate decisions.
+    /// Pending originals are not counted as staged files or passed to WebDAV.
+    func handOffLivePhotos() {
+        guard phase == .review, let batch, hasLiveIssues else { return }
+        let pending = issues.filter(\.isLive)
+        phase = .saving
+        progress = 0
+        work = Task {
+            defer { work = nil }
+            let created = Date()
+            var records: [LiveRecoveryRequest] = []
+            do {
+                for (offset, issue) in pending.enumerated() {
+                    message = "正在记录待补全实况 \(offset + 1)/\(pending.count)"
+                    let image = await issue.preview(maxPixels: 200)
+                    try Task.checkCancellation()
+                    let thumb = image?.jpegData(compressionQuality: 0.72)
+                    records.append(LiveRecoveryRequest(
+                        batchID: batch.id, index: issue.id, assetID: issue.assetID,
+                        name: issue.name, details: issue.still?.details,
+                        preview: (thumb?.count ?? 0) <= 60_000 ? thumb : nil, created: created,
+                        capturedAt: issue.still?.capturedAt
+                    ))
+                    progress = Double(offset + 1) / Double(pending.count)
+                }
+                try LiveRecoveryRequest.save(records, in: inboxDirectory())
+                deferredCount += records.count
+                pending.forEach { $0.still?.discard() }
+                issues.removeAll { $0.isLive }
+                message = ""
+                if issues.isEmpty { close() } else { phase = .review }
+            } catch {
+                guard !Task.isCancelled else { return }
+                message = "未能保存待补全列表，可重试。\(error.localizedDescription)"
+                phase = .review
+            }
+        }
+    }
+
     // After a partial save, only failed candidates remain eligible for retry.
     func approveStills() {
         guard phase == .review, let batch, pendingStills > 0 else { return }
         let pending = issues.compactMap(\.still)
+        message = ""
         phase = .saving
         progress = 0
         work = Task {
@@ -188,6 +233,7 @@ final class ShareImportModel: ObservableObject {
                 }
                 progress = Double(offset + 1) / Double(pending.count)
             }
+            message = ""
             if issues.isEmpty { close() } else { phase = .review }
         }
     }

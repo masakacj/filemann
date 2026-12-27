@@ -59,6 +59,7 @@ struct LivePhotoSimulatorCheck: View {
                 let files = PHAssetResource.assetResources(for: asset)
                 if files.contains(where: { $0.type == .photo && $0.originalFilename == photo.name }),
                    files.contains(where: { $0.type == .pairedVideo }) {
+                    try await verifyRecovery(asset, resources: files, folder: folder)
                     result = "Verified"
                     return
                 }
@@ -66,6 +67,57 @@ struct LivePhotoSimulatorCheck: View {
             try await Task.sleep(nanoseconds: 250_000_000)
         }
         result = "Error: saved asset did not contain both Live Photo resources"
+    }
+
+    @MainActor private func verifyRecovery(
+        _ asset: PHAsset, resources: [PHAssetResource], folder: URL
+    ) async throws {
+        let fm = FileManager.default
+        let inbox = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: inbox, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: inbox) }
+        let source = LivePhotoArchive.Source()
+        source.observe(resources.map(\.assetLocalIdentifier))
+        let batch = try ShareBatch.begin(received: 1, in: inbox)
+        let item = LiveRecoveryRequest(
+            batchID: batch.id, index: 1, assetID: source.assetID, name: nil,
+            details: nil, preview: nil, created: Date()
+        )
+        try LiveRecoveryRequest.save([item], in: inbox)
+        let before = try ShareInbox.ingest(from: inbox, existing: []) { _ in }
+        guard before.added.isEmpty, before.missing == [1],
+              let request = before.pendingLive.first,
+              case .exact(let exact) = await LivePhotoRecovery.lookup(request),
+              exact.localIdentifier == asset.localIdentifier else { throw LivePhotoArchive.Issue.missingPair }
+        let different = LiveRecoveryRequest(
+            batchID: batch.id, index: 1, assetID: nil, name: resources.first?.originalFilename,
+            details: nil, preview: nil, created: Date(), capturedAt: asset.creationDate
+        )
+        guard case .suggestions = await LivePhotoRecovery.lookup(different) else {
+            throw LivePhotoArchive.Issue.invalidPair
+        }
+        do {
+            try await LivePhotoRecovery.stage(different, asset: asset, in: inbox)
+            throw CocoaError(.fileWriteUnknown)
+        } catch LivePhotoArchive.Issue.invalidPair {}
+        try await LivePhotoRecovery.stage(request, asset: exact, in: inbox)
+        var saved = Data()
+        let after = try ShareInbox.ingest(from: inbox, existing: []) { saved = try JSONEncoder().encode($0) }
+        guard after.added.count == 2, after.livePhotos == 1, after.pendingLive.isEmpty,
+              after.missing.isEmpty else { throw LivePhotoArchive.Issue.missingPair }
+        for task in after.added {
+            guard let key = task.sourceRelativePath, let part = task.livePart else {
+                throw LivePhotoArchive.Issue.invalidPair
+            }
+            let original = folder.appendingPathComponent(part.role == .still ? ".pair.JPG" : ".pair.MOV")
+            guard try Data(contentsOf: inbox.appendingPathComponent(key)) == Data(contentsOf: original)
+            else { throw LivePhotoArchive.Issue.incompatibleStill }
+        }
+        let persisted = try JSONDecoder().decode([ArchiveTask].self, from: saved)
+        let again = try ShareInbox.ingest(from: inbox, existing: persisted) { _ in throw CocoaError(.fileWriteUnknown) }
+        guard again.added.isEmpty, again.pendingLive.isEmpty, again.livePhotos == 1 else {
+            throw LivePhotoArchive.Issue.invalidPair
+        }
     }
 }
 #endif

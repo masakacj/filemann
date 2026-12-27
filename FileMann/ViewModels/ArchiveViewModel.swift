@@ -22,6 +22,8 @@ final class ArchiveViewModel: ObservableObject {
     @Published var isRecoveringShareFilenames = false
     @Published var statusMessage: String?
     @Published private(set) var shareInboxSummary: String?
+    @Published private(set) var pendingLive: [LiveRecoveryRequest] = []
+    private(set) var shareReadFailed = false
     @Published var connectionTestMessage: String?
     @Published var bytesPerSecond: Double = 0
     @Published var activeWebDAVEndpoint: String?
@@ -221,6 +223,8 @@ final class ArchiveViewModel: ObservableObject {
                 from: inbox, existing: tasks, persist: TaskStore.commitTasks
             )
             shareInboxSummary = result.summary
+            pendingLive = result.pendingLive
+            shareReadFailed = result.recoveryError != nil
             guard !result.added.isEmpty else { return }
             tasks.append(contentsOf: result.added)
             invalidateVerification()
@@ -228,6 +232,7 @@ final class ArchiveViewModel: ObservableObject {
             statusMessage = "已从分享暂存区加入 \(result.added.count) 项" +
                 (unnamed > 0 ? "，其中 \(unnamed) 项待确认文件名" : "")
         } catch {
+            shareReadFailed = true
             shareInboxSummary = "分享队列未能完成读取或保存。请重试。\n\(error.localizedDescription)"
         }
     }
@@ -931,6 +936,7 @@ final class ArchiveViewModel: ObservableObject {
     /// are purged, so importing will not re-add cleared entries on launch.
     func clearAllTasks() {
         shareInboxSummary = nil
+        pendingLive = []
         TaskStore.setShouldResumeArchive(false)
         ArchiveBackgroundTaskScheduler.scheduleIfNeeded()
         queueGeneration += 1

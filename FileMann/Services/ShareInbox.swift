@@ -10,6 +10,9 @@ enum ShareInbox {
         var missing: [Int] = []
         var compatibilityIndices: [Int] = []
         var livePhotos = 0
+        var pendingLive: [LiveRecoveryRequest] = []
+        var stillOnlyCount = 0
+        var recoveryError: String?
 
         var summary: String? {
             var lines: [String] = []
@@ -19,6 +22,10 @@ enum ShareInbox {
             if livePhotos > 0 {
                 lines.append("含 \(livePhotos) 张实况照片，每张对应静态图和 MOV 两个传输任务。")
             }
+            if !pendingLive.isEmpty {
+                lines.append("待补全实况共 \(pendingLive.count) 张，其中 \(stillOnlyCount) 张仅有静态图。请核对后再清理原件。")
+            }
+            if let recoveryError { lines.append(recoveryError) }
             if !compatibilityIndices.isEmpty {
                 let indices = compatibilityIndices.prefix(20).map(String.init).joined(separator: "、")
                 lines.append("其中 \(compatibilityIndices.count) 项为已确认的 JPEG 兼容副本（\(indices)\(compatibilityIndices.count > 20 ? "…" : "")）。")
@@ -126,6 +133,34 @@ enum ShareInbox {
         result.unreadable += stagedCount - result.added.count
         let queue = existing + result.added
         if !result.added.isEmpty { try persist(queue) }
+        // A failed queue commit must leave the handoff intact. After a crash
+        // between commit and cleanup, exact batch/selection keys deduplicate it.
+        let allPairs = completePairs(in: queue)
+        let resolved = Set(queue.compactMap { task -> String? in
+            guard let part = task.livePart, allPairs.contains(part.id),
+                  let batch = task.shareBatchID, let index = task.shareSelectionIndex else { return nil }
+            return LiveRecoveryRequest.key(batch, index)
+        })
+        do {
+            let requests = try LiveRecoveryRequest.read(in: inbox)
+            result.pendingLive = requests.filter { !resolved.contains($0.id) }
+            try LiveRecoveryRequest.remove(Set(requests.map(\.id)).intersection(resolved), in: inbox)
+        } catch {
+            result.recoveryError = "待补全列表读写失败，请重新检查分享暂存区。"
+        }
+        var keysSeen = Set(result.pendingLive.map(\.id))
+        for task in queue where task.isLiveStillOnly == true {
+            guard let batch = task.shareBatchID, let index = task.shareSelectionIndex else { continue }
+            let key = LiveRecoveryRequest.key(batch, index)
+            guard !resolved.contains(key) else { continue }
+            result.stillOnlyCount += 1
+            if keysSeen.insert(key).inserted {
+                result.pendingLive.append(LiveRecoveryRequest(
+                    batchID: batch, index: index, assetID: nil, name: task.displayName,
+                    details: nil, preview: nil, created: task.sourceModifiedAt ?? .distantPast
+                ))
+            }
+        }
         if let batch, (1...1024).contains(batch.received) {
             let current = queue.filter { $0.shareBatchID == batch.id }
             let complete = completePairs(in: current)
@@ -153,7 +188,8 @@ enum ShareInbox {
             guard members.count == 2,
                   members[0].shareBatchID == members[1].shareBatchID,
                   members[0].shareSelectionIndex == members[1].shareSelectionIndex,
-                  members[0].livePart?.role != members[1].livePart?.role else { return nil }
+                  members[0].livePart?.role != members[1].livePart?.role,
+                  members[0].livePart?.edited == members[1].livePart?.edited else { return nil }
             return id
         })
     }

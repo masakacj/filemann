@@ -6,12 +6,38 @@ struct LivePhotoPart: Codable, Equatable {
     enum Role: String, Codable { case still, motion }
     let id: UUID
     let role: Role
+    var edited: Bool? = nil
+
+    var label: String {
+        let version = edited == true ? "编辑版 · " : ""
+        let still = edited == true ? "静态图" : "静态原图"
+        return "实况 · \(id.uuidString.prefix(6)) · \(version)\(role == .still ? still : "配对 MOV")"
+    }
 }
 
 /// One user selection, two unmodified resources. Never render a PHLivePhoto
 /// into a UIImage or infer a relationship from matching filenames.
 enum LivePhotoArchive {
     static let identifier = "com.apple.live-photo"
+
+    /// Preserve only an unambiguous public PhotoKit locator across retries.
+    final class Source {
+        private var identifiers = Set<String>()
+        var assetID: String? { identifiers.count == 1 ? identifiers.first : nil }
+        func observe(_ ids: [String]) {
+            identifiers.formUnion(ids.filter { !$0.isEmpty })
+        }
+    }
+
+    enum Version: Equatable {
+        case original, edited
+        var still: PHAssetResourceType { self == .original ? .photo : .fullSizePhoto }
+        var movie: PHAssetResourceType { self == .original ? .pairedVideo : .fullSizePairedVideo }
+    }
+
+    static func version(for types: [PHAssetResourceType]) -> Version? {
+        [Version.original, .edited].first { types.contains($0.still) && types.contains($0.movie) }
+    }
 
     enum Issue: LocalizedError {
         case missingPair, invalidPair, incompatibleStill
@@ -66,7 +92,7 @@ enum LivePhotoArchive {
 
     static func stage(
         provider: NSItemProvider, index: Int, batchID: UUID?, inbox: URL,
-        review: ShareStillReview? = nil
+        review: ShareStillReview? = nil, source: Source? = nil
     ) async throws -> URL {
         var failure: Error = Issue.missingPair
         if provider.canLoadObject(ofClass: PHLivePhoto.self) {
@@ -75,8 +101,10 @@ enum LivePhotoArchive {
                 do {
                     let live = try await load(from: provider)
                     defer { withExtendedLifetime(live) {} }
+                    let resources = PHAssetResource.assetResources(for: live)
+                    source?.observe(resources.map(\.assetLocalIdentifier))
                     return try await stage(
-                        resources: PHAssetResource.assetResources(for: live),
+                        resources: resources,
                         index: index, batchID: batchID, inbox: inbox, review: review
                     )
                 } catch is CancellationError {
@@ -157,15 +185,16 @@ enum LivePhotoArchive {
         return result
     }
 
-    /// Only take the two original components from the same PhotoKit object.
-    /// Do not combine the edited still with the original movie, or vice versa.
+    /// Prefer the original pair. Apple also delivers edited-only pairs.
+    /// Never mix versions or silently downgrade on a network failure.
     static func stage(
         resources: [PHAssetResource], index: Int, batchID: UUID?, inbox: URL,
         review: ShareStillReview? = nil
     ) async throws -> URL {
-        let clip = resources.first(where: { $0.type == .pairedVideo })
-        guard let still = resources.first(where: { $0.type == .photo }),
-              clip != nil || review != nil else { throw Issue.missingPair }
+        let version = Self.version(for: resources.map(\.type))
+        let stillType = version?.still ?? (resources.contains { $0.type == .photo } ? .photo : .fullSizePhoto)
+        guard let still = resources.first(where: { $0.type == stillType }),
+              version != nil || review != nil else { throw Issue.missingPair }
         let type = still.uniformTypeIdentifier
         let requestedHEIC = FileMannMediaRepresentation.isHEICType(type) ||
             ["heic", "heif"].contains((still.originalFilename as NSString).pathExtension.lowercased())
@@ -186,17 +215,22 @@ enum LivePhotoArchive {
             }
         }
         try Task.checkCancellation()
-        guard let clip else { throw Issue.missingPair }
+        guard let version, let clip = resources.first(where: { $0.type == version.movie }) else {
+            throw Issue.missingPair
+        }
+        guard still.assetLocalIdentifier == clip.assetLocalIdentifier else { throw Issue.invalidPair }
         try await manager.writeData(for: clip, toFile: movie, options: options)
         try Task.checkCancellation()
         let signature = try FileMannMediaRepresentation.fileSignature(at: photo)
         guard signature == .heic || (!requestedHEIC && signature == .jpeg) else {
             throw Issue.incompatibleStill
         }
+        _ = try await validate(photo: photo, movie: movie)
+        try Task.checkCancellation()
         let result = try publish(
             photo: photo, movie: movie, photoName: still.originalFilename,
             movieName: clip.originalFilename, photoType: type, index: index,
-            batchID: batchID, inbox: inbox
+            batchID: batchID, inbox: inbox, edited: version == .edited
         )
         published = true
         return result
@@ -204,20 +238,20 @@ enum LivePhotoArchive {
 
     static func publish(
         photo: URL, movie: URL, photoName: String, movieName: String,
-        photoType: String, index: Int, batchID: UUID?, inbox: URL
+        photoType: String, index: Int, batchID: UUID?, inbox: URL, edited: Bool = false
     ) throws -> URL {
         let id = UUID()
         let first = try FileMannShareFileNaming.stageForQueue(
             sourceURL: photo, suggestedName: photoName, typeIdentifier: photoType,
             selectionIndex: index, batchID: batchID,
-            livePart: LivePhotoPart(id: id, role: .still), in: inbox
+            livePart: LivePhotoPart(id: id, role: .still, edited: edited), in: inbox
         )
         do {
             try Task.checkCancellation()
             _ = try FileMannShareFileNaming.stageForQueue(
                 sourceURL: movie, suggestedName: movieName, typeIdentifier: UTType.quickTimeMovie.identifier,
                 selectionIndex: index, batchID: batchID,
-                livePart: LivePhotoPart(id: id, role: .motion), in: inbox
+                livePart: LivePhotoPart(id: id, role: .motion, edited: edited), in: inbox
             )
             return first
         } catch {
