@@ -628,6 +628,12 @@ final class ArchiveViewModel: ObservableObject {
         // A manual rename is explicit; never silently sanitize, truncate,
         // normalize Unicode, or change the extension's case.
         let requested = proposed
+        if tasks[index].livePart != nil,
+           (requested as NSString).pathExtension.lowercased() !=
+            (tasks[index].displayName as NSString).pathExtension.lowercased() {
+            statusMessage = "实况原件需保留原来的扩展名，以便恢复到相册"
+            return
+        }
         if tasks[index].isCompatibilityJPEG == true,
            !["jpg", "jpeg"].contains((requested as NSString).pathExtension.lowercased()) {
             statusMessage = "这是 JPEG 兼容副本，请保留 .jpg 或 .jpeg 扩展名"

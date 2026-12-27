@@ -5,7 +5,11 @@ import Photos
 /// Persisted archive queue, independent from which media tab is open.
 struct TransferQueueView: View {
     @EnvironmentObject private var model: ArchiveViewModel
-    @State private var isShowingOriginalPicker = false
+    private enum ImportMode: String, Identifiable {
+        case originals, live
+        var id: String { rawValue }
+    }
+    @State private var importMode: ImportMode?
     @State private var isShowingClearConfirmation = false
     @State private var isShowingRename = false
     @State private var renamingTask: ArchiveTask?
@@ -147,13 +151,20 @@ struct TransferQueueView: View {
 
                 Section {
                     Button {
-                        isShowingOriginalPicker = true
+                        importMode = .originals
                     } label: {
                         Label(
                             "从相册导入原格式（优先 HEIC）",
                             systemImage: "photo.on.rectangle.angled"
                         )
                     }
+                    Button {
+                        importMode = .live
+                    } label: {
+                        Label("从相册导入实况原件", systemImage: "livephoto")
+                    }
+                    Text("实况原图和配对 MOV 分为两个任务。两项均归档后，在 NAS 打开原图即可恢复到相册。")
+                        .font(.caption).foregroundStyle(.secondary)
 
                     HStack {
                         Button {
@@ -259,6 +270,12 @@ struct TransferQueueView: View {
                                         task.state == .failed
                                             ? .red : .secondary
                                     )
+                            }
+                            if let part = task.livePart {
+                                Label("实况 · \(part.id.uuidString.prefix(6)) · " +
+                                      (part.role == .still ? "静态原图" : "配对 MOV"),
+                                      systemImage: "livephoto")
+                                    .font(.caption).foregroundStyle(.secondary)
                             }
                             if task.isCompatibilityJPEG == true {
                                 Label("JPEG 兼容副本" + (task.shareSelectionIndex.map {
@@ -370,8 +387,9 @@ struct TransferQueueView: View {
                 }
             )
         }
-        .sheet(isPresented: $isShowingOriginalPicker) {
+        .sheet(item: $importMode) { mode in
             OriginalPhotosPicker(
+                liveOnly: mode == .live,
                 onProgress: { processed, total in
                     model.statusMessage =
                         "正在从相册导入原格式 \(processed)/\(total)…"
@@ -386,7 +404,7 @@ struct TransferQueueView: View {
                         "原格式相册导入：已暂存 \(imported) 项，" +
                         "失败 \(failed) 项。" +
                         (detail.isEmpty ? "" : "\n" + detail)
-                    isShowingOriginalPicker = false
+                    importMode = nil
                 }
             )
         }

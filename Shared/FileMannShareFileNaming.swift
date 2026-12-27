@@ -134,6 +134,7 @@ enum FileMannShareFileNaming {
         var byteCount: Int64? = nil
         var originalName: String? = nil
         var isCompatibilityJPEG: Bool? = nil
+        var livePart: LivePhotoPart? = nil
     }
 
     /// iOS Photos sometimes passes `IMG_0123` with no extension despite
@@ -314,6 +315,7 @@ enum FileMannShareFileNaming {
         selectionIndex: Int,
         batchID: UUID? = nil,
         jpegReview: ShareJPEGReview? = nil,
+        livePart: LivePhotoPart? = nil,
         in inbox: URL
     ) throws -> URL {
         return try FileMannMediaRepresentation.coordinatedRead(at: sourceURL) { coordinated in
@@ -347,7 +349,7 @@ enum FileMannShareFileNaming {
                     selectionIndex: selectionIndex,
                     needsFilenameDecision: resolved == nil,
                     inferredExtension: resolved?.inferredExtension,
-                    batchID: batchID
+                    batchID: batchID, livePart: livePart
                 )
             )
         }

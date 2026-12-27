@@ -194,7 +194,19 @@ jobs:
           curl -kfsS https://127.0.0.1:8766/__health
           curl -kfsS https://127.0.0.1:8767/__health
 
-          xcodebuild             -project FileMann.xcodeproj             -scheme FileMann             -configuration Debug             -destination "platform=iOS Simulator,id=$SIM_UDID"             -derivedDataPath "$PWD/build/TestDerivedData"             -resultBundlePath "$PWD/build/test-results/FileMann.xcresult"             test 2>&1 | tee build/logs/xcode-test.log
+          xctest_args=(-project FileMann.xcodeproj -scheme FileMann -configuration Debug
+            -destination "platform=iOS Simulator,id=$SIM_UDID"
+            -derivedDataPath "$PWD/build/TestDerivedData")
+          xcodebuild "${xctest_args[@]}" build-for-testing 2>&1 | tee build/logs/xcode-test-build.log
+          # Only this disposable simulator gets a synthetic Live Photo written to its library.
+          xcrun simctl install "$SIM_UDID" "$PWD/build/TestDerivedData/Build/Products/Debug-iphonesimulator/FileMann.app"
+          xcrun simctl privacy "$SIM_UDID" grant photos com.masakacj.filemann
+          xcrun simctl privacy "$SIM_UDID" grant photos-add com.masakacj.filemann
+          APP_DATA="$(xcrun simctl get_app_container "$SIM_UDID" com.masakacj.filemann data)"
+          touch "$APP_DATA/Documents/.filemann-live-ci"
+          xcodebuild "${xctest_args[@]}" -resultBundlePath "$PWD/build/test-results/FileMann.xcresult" \
+            test-without-building 2>&1 | tee build/logs/xcode-test.log
+          grep -q 'FileMann live pair round trip verified' build/logs/xcode-test.log
 
           python3 Tests/MockWebDAV/assert_requests.py             --local-log build/mock-webdav/local.jsonl             --remote-log build/mock-webdav/remote.jsonl
 

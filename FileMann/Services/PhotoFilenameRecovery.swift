@@ -45,6 +45,11 @@ enum PhotoFilenameRecoveryPolicy {
 }
 
 enum PhotoAssetFilenameResolver {
+    static func accessibleAsset(_ id: String?) -> PHAsset? {
+        guard isAuthorized, let id else { return nil }
+        return PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
+    }
+
     static var isAuthorized: Bool {
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         return status == .authorized || status == .limited
@@ -54,23 +59,20 @@ enum PhotoAssetFilenameResolver {
         assetIdentifier: String?,
         provider: NSItemProvider
     ) -> String? {
-        guard isAuthorized,
-              let assetIdentifier,
-              let asset = PHAsset.fetchAssets(
-                  withLocalIdentifiers: [assetIdentifier], options: nil
-              ).firstObject else { return nil }
+        guard let asset = accessibleAsset(assetIdentifier) else { return nil }
 
         let selectedType = FileMannMediaRepresentation
             .preferredTypeIdentifier(
                 from: provider.registeredTypeIdentifiers
             )
         let movieType = selectedType.flatMap { UTType($0) }
-        let isVideo = movieType?.conforms(to: .movie) == true ||
+        let isVideo = !asset.mediaSubtypes.contains(.photoLive) &&
+            (movieType?.conforms(to: .movie) == true ||
             movieType?.conforms(to: .video) == true ||
-            (movieType == nil && asset.mediaType == .video)
+            (movieType == nil && asset.mediaType == .video))
 
         let resourceKinds: [PHAssetResourceType] = isVideo
-            ? [.video, .pairedVideo, .fullSizeVideo]
+            ? [.video, .fullSizeVideo]
             : [.photo, .fullSizePhoto, .alternatePhoto]
         let resources = PHAssetResource.assetResources(for: asset)
         let original = resourceKinds.lazy.compactMap { kind in

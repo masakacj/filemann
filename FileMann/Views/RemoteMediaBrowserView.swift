@@ -125,6 +125,7 @@ struct RemoteMediaBrowserView: View {
                 case .image:
                     RemoteImageViewerView(
                         entry: entry,
+                        movies: LivePhotoRestore.candidates(for: entry, in: viewModel.entries),
                         settings: settings,
                         password: password,
                         baseURLString: baseURL
