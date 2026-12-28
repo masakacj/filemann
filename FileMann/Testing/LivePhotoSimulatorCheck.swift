@@ -100,6 +100,30 @@ struct LivePhotoSimulatorCheck: View {
             try await LivePhotoRecovery.stage(different, asset: asset, in: inbox)
             throw CocoaError(.fileWriteUnknown)
         } catch LivePhotoArchive.Issue.invalidPair {}
+        // A Photos share can leave only the 200 px reference in the handoff.
+        guard let cg = ShareStillReview.preview(at: folder.appendingPathComponent(".pair.JPG"), maxPixels: 200),
+              let thumb = UIImage(cgImage: cg).jpegData(compressionQuality: 0.72) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let anonymous = LiveRecoveryRequest(
+            batchID: batch.id, index: 1, assetID: nil, name: nil,
+            details: nil, preview: thumb, created: Date()
+        )
+        try LiveRecoveryRequest.save([anonymous], in: inbox)
+        let handoff = try ShareInbox.ingest(from: inbox, existing: []) { _ in throw CocoaError(.fileWriteUnknown) }
+        guard let pending = handoff.pendingLive.first,
+              case .suggestions(let choices, _) = await LivePhotoRecovery.lookup(pending),
+              choices.first?.localIdentifier == asset.localIdentifier else {
+            throw NSError(domain: "RecoveryCheck", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Preview-only handoff did not suggest the restored Live Photo"
+            ])
+        }
+        do {
+            try await LivePhotoRecovery.stage(pending, asset: asset, in: inbox)
+            throw CocoaError(.fileWriteUnknown)
+        } catch LivePhotoArchive.Issue.invalidPair {}
+        try await verifyPreviewBatch(asset, jpeg: thumb)
+        try LiveRecoveryRequest.save([request], in: inbox)
         try await LivePhotoRecovery.stage(request, asset: exact, in: inbox)
         var saved = Data()
         let after = try ShareInbox.ingest(from: inbox, existing: []) { saved = try JSONEncoder().encode($0) }
@@ -121,11 +145,47 @@ struct LivePhotoSimulatorCheck: View {
         let key = "\(batch.id.uuidString.prefix(6)) #1 "
         let events = try LivePhotoLog.Store.shared.lines().filter { $0.contains(key) }
         let text = LivePhotoLog.Store.shared.report(events)
-        guard ["系统标识精确匹配", "选用原始配对", "系统配对验证通过", "队列已保存实况配对"]
+        guard ["系统标识精确匹配", "可读预览=1", "本机实况候选", "选用原始配对", "系统配对验证通过", "队列已保存实况配对"]
                 .allSatisfy({ text.contains($0) }),
               !text.contains(asset.localIdentifier),
               !resources.contains(where: { text.contains($0.originalFilename) }) else {
             throw CocoaError(.fileReadCorruptFile)
+        }
+    }
+
+    @MainActor private func verifyPreviewBatch(_ asset: PHAsset, jpeg: Data) async throws {
+        let fm = FileManager.default
+        let inbox = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: inbox, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: inbox) }
+        let batch = try ShareBatch.begin(received: 10, in: inbox)
+        let items = (1...10).map { index in
+            LiveRecoveryRequest(batchID: batch.id, index: index, assetID: nil, name: nil,
+                                details: nil, preview: jpeg, created: Date())
+        }
+        try LiveRecoveryRequest.save(items, in: inbox)
+        var passes = 0
+        let results = await LivePhotoRecovery.lookup(items, bookmarks: [:]) { index, _ in
+            if index == 0 { passes += 1 }
+            return true
+        }
+        guard passes == 1, results.count == items.count else { throw CocoaError(.fileReadCorruptFile) }
+        for item in items {
+            guard let result = results[item.id], case .suggestions(let matches, _) = result,
+                  matches.count <= 4, matches.first?.localIdentifier == asset.localIdentifier else {
+                throw LivePhotoArchive.Issue.invalidPair
+            }
+        }
+        let stopped = await LivePhotoRecovery.lookup(items, bookmarks: [:]) { _, _ in false }
+        guard let first = items.first, let result = stopped[first.id],
+              case .suggestions(let skipped, _) = result, skipped.isEmpty else {
+            throw LivePhotoArchive.Issue.invalidPair
+        }
+        try await LivePhotoRecovery.stage(first, asset: asset, in: inbox, confirmed: true)
+        let staged = try ShareInbox.ingest(from: inbox, existing: []) { _ in }
+        guard staged.livePhotos == 1, staged.added.count == 2, staged.pendingLive.count == 9,
+              !staged.pendingLive.contains(where: { $0.id == first.id }) else {
+            throw LivePhotoArchive.Issue.invalidPair
         }
     }
 }

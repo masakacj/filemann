@@ -195,7 +195,11 @@ final class ShareImportModel: ObservableObject {
                     message = "正在记录待补全实况 \(offset + 1)/\(pending.count)"
                     let image = await issue.preview(maxPixels: 200)
                     try Task.checkCancellation()
-                    let thumb = image?.jpegData(compressionQuality: 0.72)
+                    var thumb = image?.jpegData(compressionQuality: 0.72)
+                    if (thumb?.count ?? 0) > 60_000 {
+                        let smaller = image?.preparingThumbnail(of: CGSize(width: 128, height: 128))
+                        thumb = smaller?.jpegData(compressionQuality: 0.65)
+                    }
                     records.append(LiveRecoveryRequest(
                         batchID: batch.id, index: issue.id, assetID: issue.assetID,
                         name: issue.name, details: issue.still?.details,
@@ -206,6 +210,7 @@ final class ShareImportModel: ObservableObject {
                 }
                 try LiveRecoveryRequest.save(records, in: inboxDirectory())
                 LivePhotoLog(batch.id).note("转交成功", ["数量": records.count,
+                    "含预览": records.filter { $0.preview != nil }.count,
                     "含标识": records.filter { $0.assetID != nil }.count,
                     "含拍摄时间": records.filter { $0.capturedAt != nil }.count])
                 deferredCount += records.count

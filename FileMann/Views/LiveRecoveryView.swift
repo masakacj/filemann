@@ -7,6 +7,7 @@ struct LiveRecoveryView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var picker: LiveRecoveryRequest?
     @State private var busy = false
+    @State private var matching = false
     @State private var status = ""
     @State private var messages: [String: String] = [:]
     @State private var candidates: [String: [PHAsset]] = [:]
@@ -28,14 +29,16 @@ struct LiveRecoveryView: View {
                     if !model.pendingLive.isEmpty {
                         Button("从相册匹配并补全") { matchAll() }
                             .disabled(busy)
-                        Text("授权后按系统照片标识补全。相近拍摄时间只用于推荐，请核对后选择。可手动指定单张，无需开放整个相册。")
+                        Text("仅用系统照片标识自动补全。缺少标识时，会按拍摄时间或在本机比对实况缩略图。候选需核对后确认，也可手动指定。")
                         Text("优先读取原件，可能从 iCloud 下载。仅有完整编辑版时会标注。验证通过后新增原图与视频两个任务，已有静态副本会保留。")
                     }
                     if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
                     if busy {
                         ProgressView()
-                        Button("处理完当前项后停止") { stopAfterCurrent = true }
-                            .disabled(stopAfterCurrent)
+                        if matching {
+                            Button(stopAfterCurrent ? "正在停止…" : "停止匹配") { stopAfterCurrent = true }
+                                .disabled(stopAfterCurrent)
+                        }
                     } else if model.pendingLive.isEmpty {
                         Label("当前没有待补全实况", systemImage: "checkmark.circle")
                     }
@@ -73,13 +76,7 @@ struct LiveRecoveryView: View {
                 recover(request, asset: asset, provider: selected.itemProvider)
             }
         }
-        .alert(item: $confirmation) { choice in
-            Alert(title: Text("用这张实况补全第 \(choice.request.index) 项？"),
-                  message: Text("拍摄时间相近的照片可能不同。确认后会读取所选照片的整对资源。"),
-                  primaryButton: .default(Text("确认补全")) {
-                      recover(choice.request, asset: choice.asset)
-                  }, secondaryButton: .cancel(Text("取消")))
-        }
+        .sheet(item: $confirmation) { choice in comparison(choice) }
         .confirmationDialog("移除这条待补全记录？", isPresented: Binding(
             get: { removal != nil }, set: { if !$0 { removal = nil } }
         ), presenting: removal) { request in
@@ -102,18 +99,49 @@ struct LiveRecoveryView: View {
         }
     }
 
+    @ViewBuilder private func referenceImage(_ request: LiveRecoveryRequest, size: CGFloat) -> some View {
+        Group {
+            if let data = request.preview, let image = UIImage(data: data) {
+                Image(uiImage: image).resizable().scaledToFit()
+            } else if let kept = keptStill(request) {
+                FileThumbnailView(bookmark: kept.bookmark)
+            } else {
+                Label("无预览", systemImage: "livephoto.slash").font(.caption).foregroundStyle(.secondary)
+            }
+        }.frame(width: size, height: size).clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func comparison(_ choice: Choice) -> some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 12) {
+                    Text("分享第 \(choice.request.index) 项").font(.headline)
+                    referenceImage(choice.request, size: 200)
+                    if let name = choice.request.name { Text(name).font(.caption) }
+                    Divider()
+                    Text("相册中的实况").font(.headline)
+                    Text("请核对画面和时间。确认后会读取这张实况的静态图和配对 MOV。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    RecoverySuggestion(asset: choice.asset, confirm: {
+                        confirmation = nil
+                        recover(choice.request, asset: choice.asset)
+                    })
+                }.padding()
+            }
+            .navigationTitle("核对实况")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { confirmation = nil }
+                }
+            }
+        }
+    }
+
     @ViewBuilder private func recoveryRow(_ request: LiveRecoveryRequest) -> some View {
         let kept = keptStill(request)
         HStack(spacing: 12) {
-            Group {
-                if let data = request.preview, let image = UIImage(data: data) {
-                    Image(uiImage: image).resizable().scaledToFit()
-                } else if let kept {
-                    FileThumbnailView(bookmark: kept.bookmark)
-                } else {
-                    Image(systemName: "livephoto.slash").foregroundStyle(.secondary)
-                }
-            }.frame(width: 84, height: 84).clipShape(RoundedRectangle(cornerRadius: 8))
+            referenceImage(request, size: 84)
             VStack(alignment: .leading, spacing: 4) {
                 Text("分享第 \(request.index) 项 · 批次 \(request.batchID.uuidString.prefix(6))").font(.headline)
                 if let name = request.name { Text(name) }
@@ -125,11 +153,12 @@ struct LiveRecoveryView: View {
         }
         if let message = messages[request.id] { Text(message).font(.footnote) }
         if let matches = candidates[request.id], !matches.isEmpty {
-            Text("拍摄时间相近，请对照上图确认").font(.caption)
             ScrollView(.horizontal) {
                 HStack {
                     ForEach(matches, id: \.localIdentifier) { asset in
-                        Button { confirmation = Choice(request: request, asset: asset) } label: {
+                        Button {
+                            confirmation = Choice(request: request, asset: asset)
+                        } label: {
                             RecoverySuggestion(asset: asset)
                         }.buttonStyle(.plain)
                     }
@@ -148,12 +177,15 @@ struct LiveRecoveryView: View {
     @MainActor private func matchAll() {
         guard !busy else { return }
         busy = true
+        matching = true
         stopAfterCurrent = false
+        candidates.removeAll()
+        messages.removeAll()
         status = "正在检查相册权限…"
         let session = LivePhotoLog()
         session.note("批量补全开始", ["待补全": model.pendingLive.count])
         Task {
-            defer { busy = false }
+            defer { matching = false; busy = false }
             let access = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
             session.permission(access)
             guard access == .authorized || access == .limited else {
@@ -161,21 +193,30 @@ struct LiveRecoveryView: View {
                 return
             }
             let pending = model.pendingLive
+            status = "正在检查照片标识和拍摄时间…"
+            var bookmarks = [String: Data]()
+            for request in pending { bookmarks[request.id] = keptStill(request)?.bookmark }
+            let results = await LivePhotoRecovery.lookup(pending, bookmarks: bookmarks) { done, total in
+                status = "正在查找本机实况 \(done)/\(total)…"
+                return !stopAfterCurrent
+            }
             var recovered = 0
-            for (offset, request) in pending.enumerated() {
-                if stopAfterCurrent { break }
-                status = "正在匹配 \(offset + 1)/\(pending.count)…"
-                let bookmark = keptStill(request)?.bookmark
-                switch await LivePhotoRecovery.lookup(request, stillBookmark: bookmark) {
+            var suggested = 0
+            for request in pending {
+                guard let result = results[request.id] else { continue }
+                switch result {
                 case .exact(let asset):
+                    if stopAfterCurrent { continue }
                     if await stage(request, asset: asset, confirmed: false) { recovered += 1 }
                 case .suggestions(let matches, let reason):
+                    if !matches.isEmpty { suggested += 1 }
                     candidates[request.id] = matches
                     messages[request.id] = reason
                 }
             }
-            status = "已补全 \(recovered) 张，仍有 \(model.pendingLive.count) 张待处理。"
-            session.note("批量补全结束", ["已补全": recovered, "待处理": model.pendingLive.count,
+            status = (stopAfterCurrent ? "已停止。" : "") +
+                "已补全 \(recovered) 张，\(suggested) 张有候选待确认，共 \(model.pendingLive.count) 张待处理。"
+            session.note("批量补全结束", ["已补全": recovered, "有候选": suggested, "待处理": model.pendingLive.count,
                                       "提前停止": stopAfterCurrent ? 1 : 0])
         }
     }
@@ -231,28 +272,42 @@ struct LiveRecoveryView: View {
 
 private struct RecoverySuggestion: View {
     let asset: PHAsset
+    var confirm: (() -> Void)? = nil
+    private var expanded: Bool { confirm != nil }
     @State private var image: UIImage?
+    @State private var failed = false
     @State private var requestID: PHImageRequestID?
 
     var body: some View {
+        let side: CGFloat = expanded ? 260 : 116
         VStack {
             if let image {
-                Image(uiImage: image).resizable().scaledToFit().frame(width: 108, height: 108)
+                Image(uiImage: image).resizable().scaledToFit().frame(width: side, height: side)
+            } else if failed {
+                Label(expanded ? "无法读取预览，请返回重试" : "点开查看", systemImage: "icloud")
+                    .font(.caption).frame(width: side, height: side)
             } else {
-                Image(systemName: "icloud").frame(width: 108, height: 108)
+                ProgressView().frame(width: side, height: side)
             }
             if let date = asset.creationDate {
-                Text(date.formatted(date: .omitted, time: .standard)).font(.caption)
+                Text(date.formatted(date: .numeric, time: .standard)).font(.caption)
+            }
+            if let confirm {
+                Button("确认补全", action: confirm).buttonStyle(.borderedProminent)
+                    .disabled(image == nil).padding(.top)
             }
         }
         .onAppear {
             let options = PHImageRequestOptions()
-            options.isNetworkAccessAllowed = true
+            options.isNetworkAccessAllowed = expanded
             requestID = PHImageManager.default().requestImage(
-                for: asset, targetSize: CGSize(width: 240, height: 240),
+                for: asset, targetSize: CGSize(width: side * 2, height: side * 2),
                 contentMode: .aspectFit, options: options
             ) { result, _ in
-                if let result { DispatchQueue.main.async { image = result } }
+                DispatchQueue.main.async {
+                    if let result { image = result }
+                    else { failed = true }
+                }
             }
         }
         .onDisappear {
