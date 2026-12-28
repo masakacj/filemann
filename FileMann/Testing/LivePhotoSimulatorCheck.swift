@@ -100,6 +100,28 @@ struct LivePhotoSimulatorCheck: View {
             try await LivePhotoRecovery.stage(different, asset: asset, in: inbox)
             throw CocoaError(.fileWriteUnknown)
         } catch LivePhotoArchive.Issue.invalidPair {}
+        // A Photos share can leave only the 200 px reference in the handoff.
+        guard let cg = ShareStillReview.preview(at: folder.appendingPathComponent(".pair.JPG"), maxPixels: 200),
+              let thumb = UIImage(cgImage: cg).jpegData(compressionQuality: 0.72) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let anonymous = LiveRecoveryRequest(
+            batchID: batch.id, index: 1, assetID: nil, name: nil,
+            details: nil, preview: thumb, created: Date()
+        )
+        try LiveRecoveryRequest.save([anonymous], in: inbox)
+        let handoff = try ShareInbox.ingest(from: inbox, existing: []) { _ in throw CocoaError(.fileWriteUnknown) }
+        guard let pending = handoff.pendingLive.first,
+              case .suggestions(let choices, _) = await LivePhotoRecovery.lookup(pending),
+              choices.first?.localIdentifier == asset.localIdentifier else {
+            throw NSError(domain: "RecoveryCheck", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Preview-only handoff did not suggest the restored Live Photo"
+            ])
+        }
+        do {
+            try await LivePhotoRecovery.stage(pending, asset: asset, in: inbox)
+            throw CocoaError(.fileWriteUnknown)
+        } catch LivePhotoArchive.Issue.invalidPair {}
         try await LivePhotoRecovery.stage(request, asset: exact, in: inbox)
         var saved = Data()
         let after = try ShareInbox.ingest(from: inbox, existing: []) { saved = try JSONEncoder().encode($0) }

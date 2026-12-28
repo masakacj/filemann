@@ -143,6 +143,10 @@ final class LivePhotoTests: XCTestCase {
         ))
         image.setFillColor(red: 0.1, green: 0.5, blue: 0.9, alpha: 1)
         image.fill(CGRect(x: 0, y: 0, width: 320, height: 240))
+        image.setFillColor(red: 1, green: 0.85, blue: 0.2, alpha: 1)
+        image.fill(CGRect(x: 35, y: 10, width: 108, height: 170))
+        image.setFillColor(red: 0.1, green: 0.15, blue: 0.25, alpha: 1)
+        image.fill(CGRect(x: 195, y: 100, width: 110, height: 92))
         let dest = try XCTUnwrap(CGImageDestinationCreateWithURL(
             photo as CFURL, UTType.jpeg.identifier as CFString, 1, nil
         ))
