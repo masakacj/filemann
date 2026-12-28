@@ -32,6 +32,44 @@ final class LivePhotoTests: XCTestCase {
         XCTAssertNil(source.assetID)
     }
 
+    func testPreviewRecompressionRecommendsSimilarButRejectsOtherScenesAndAspectRatios() throws {
+        func render(_ size: CGSize, mirrored: Bool = false) -> UIImage {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+                UIColor.blue.setFill()
+                ctx.fill(CGRect(origin: .zero, size: size))
+                UIColor.yellow.setFill()
+                ctx.fill(CGRect(x: mirrored ? size.width / 2 : 0, y: 0, width: size.width / 2, height: size.height))
+            }
+        }
+        let size = CGSize(width: 200, height: 150)
+        let jpeg = try XCTUnwrap(render(size).jpegData(compressionQuality: 0.60))
+        let reference = try XCTUnwrap(LivePreview(XCTUnwrap(UIImage(data: jpeg))))
+        let local = try XCTUnwrap(LivePreview(render(CGSize(width: 128, height: 96))))
+        let opposite = try XCTUnwrap(LivePreview(render(size, mirrored: true)))
+        let portrait = try XCTUnwrap(LivePreview(render(CGSize(width: 150, height: 200))))
+        XCTAssertNotNil(reference.distance(to: local))
+        XCTAssertNil(reference.distance(to: opposite))
+        XCTAssertNil(reference.distance(to: portrait))
+    }
+
+    func testPreviewSearchRejectsPlaceholdersAndUnreadableThumbnails() throws {
+        func reference(_ name: String?) -> LivePreviewSearch.Reference? {
+            let request = LiveRecoveryRequest(
+                batchID: UUID(), index: 1, assetID: nil, name: name,
+                details: nil, preview: Data([1, 2, 3]), created: Date()
+            )
+            return LivePreviewSearch.Reference(request, still: nil)
+        }
+        XCTAssertNil(reference(nil))
+        XCTAssertNil(reference("file.jpg"))
+        XCTAssertNil(reference("FileMann-待命名-123456789abc.JPG"))
+        XCTAssertNil(reference("../IMAGE_0042.JPG"))
+        XCTAssertEqual(reference("IMG_0042.JPG")?.stem, "img_0042")
+        XCTAssertEqual(reference("img_0042.heic")?.stem, "img_0042")
+    }
+
     func testRecoveryQueueCommitMustPrecedeReceiptCleanupAndPreserveOtherBatches() throws {
         let batch = try ShareBatch.begin(received: 1, in: inbox)
         let current = LiveRecoveryRequest(batchID: batch.id, index: 1, assetID: nil,
