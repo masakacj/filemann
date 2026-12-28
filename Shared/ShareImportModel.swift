@@ -139,6 +139,7 @@ final class ShareImportModel: ObservableObject {
                                 let log = LivePhotoLog(receipt.id, index)
                                 if !live { log.provider(provider) }
                                 log.note("静态图待确认", ["识别实况": live ? 1 : 0, "标识": source.assetID == nil ? 0 : 1,
+                                                      "含配对标识": still.pairingID == nil ? 0 : 1,
                                                       "HEIC": still.signature == .heic ? 1 : 0,
                                                       "拍摄时间": still.capturedAt == nil ? 0 : 1])
                                 issues.append(ShareIssue(
@@ -204,7 +205,7 @@ final class ShareImportModel: ObservableObject {
                         batchID: batch.id, index: issue.id, assetID: issue.assetID,
                         name: issue.name, details: issue.still?.details,
                         preview: (thumb?.count ?? 0) <= 60_000 ? thumb : nil, created: created,
-                        capturedAt: issue.still?.capturedAt
+                        capturedAt: issue.still?.capturedAt, pairingID: issue.still?.pairingID
                     ))
                     progress = Double(offset + 1) / Double(pending.count)
                 }

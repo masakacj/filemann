@@ -45,7 +45,7 @@ enum LivePhotoRecovery {
         var reason = "分享未提供照片标识"
         if let id = request.assetID, !id.isEmpty {
             if let asset = PhotoAssetFilenameResolver.accessibleAsset(id), asset.localIdentifier == id {
-                if asset.mediaSubtypes.contains(.photoLive) {
+                if asset.mediaSubtypes.contains(.photoLive) || hasPair(asset) {
                     log.note("系统标识精确匹配")
                     return .exact(asset)
                 }
@@ -93,20 +93,22 @@ enum LivePhotoRecovery {
     private static func near(_ date: Date, log: LivePhotoLog) -> [PHAsset] {
         let options = PHFetchOptions()
         options.predicate = NSPredicate(
-            format: "creationDate >= %@ AND creationDate <= %@ AND (mediaSubtypes & %d) != 0",
-            date.addingTimeInterval(-2) as NSDate, date.addingTimeInterval(2) as NSDate,
-            PHAssetMediaSubtype.photoLive.rawValue
+            format: "creationDate >= %@ AND creationDate <= %@",
+            date.addingTimeInterval(-2) as NSDate, date.addingTimeInterval(2) as NSDate
         )
-        options.fetchLimit = 4
         let found = PHAsset.fetchAssets(with: .image, options: options)
         var suggestions: [PHAsset] = []
         for index in 0..<found.count {
             let asset = found.object(at: index)
-            if asset.mediaSubtypes.contains(.photoLive) { suggestions.append(asset) }
+            if asset.mediaSubtypes.contains(.photoLive) || hasPair(asset) { suggestions.append(asset) }
             if suggestions.count == 4 { break }
         }
         log.note("按拍摄时间查找", ["范围秒": 2, "图像数": found.count, "实况候选": suggestions.count])
         return suggestions
+    }
+
+    static func hasPair(_ asset: PHAsset) -> Bool {
+        LivePhotoArchive.version(for: PHAssetResource.assetResources(for: asset).map(\.type)) != nil
     }
 
     static func stage(
@@ -115,15 +117,46 @@ enum LivePhotoRecovery {
     ) async throws {
         request.log.note("准备从相册读取", ["手动确认": confirmed ? 1 : 0,
                                        "实况标记": asset.mediaSubtypes.contains(.photoLive) ? 1 : 0])
-        guard asset.mediaSubtypes.contains(.photoLive),
+        guard asset.mediaType == .image,
               confirmed || request.assetID == asset.localIdentifier else {
             request.log.note("跳过非实况或未经确认的项目")
             throw LivePhotoArchive.Issue.invalidPair
         }
         try Task.checkCancellation()
-        _ = try await LivePhotoArchive.stage(
-            resources: PHAssetResource.assetResources(for: asset),
-            index: request.index, batchID: request.batchID, inbox: inbox
-        )
+        try await importPair(asset, in: inbox, index: request.index, batch: request.batchID,
+                             expectedID: request.pairingID)
+    }
+
+    /// A downloaded image may be playable in Photos even when the picker
+    /// does not expose it through its Live Photos filter.
+    static func importPair(_ asset: PHAsset, in inbox: URL, index: Int,
+                           batch: UUID? = nil, expectedID: UUID? = nil) async throws {
+        let log = LivePhotoLog(batch, index)
+        let files = PHAssetResource.assetResources(for: asset)
+        var live: PHLivePhoto?
+        if LivePhotoArchive.version(for: files.map(\.type)) == nil {
+            log.resources(files)
+            log.note("相册未列出完整配对，向系统请求实况原件")
+            let options = PHLivePhotoRequestOptions()
+            options.version = .original
+            options.deliveryMode = .highQualityFormat
+            options.isNetworkAccessAllowed = true
+            live = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<PHLivePhoto, Error>) in
+                PHImageManager.default().requestLivePhoto(
+                    for: asset, targetSize: PHImageManagerMaximumSize, contentMode: .aspectFit, options: options
+                ) { value, info in
+                    if info?[PHImageResultIsDegradedKey] as? Bool == true { return }
+                    if let value { continuation.resume(returning: value) }
+                    else {
+                        log.note("未取得系统实况原件", error: info?[PHImageErrorKey] as? Error)
+                        continuation.resume(throwing: LivePhotoArchive.Issue.missingPair)
+                    }
+                }
+            }
+        }
+        defer { withExtendedLifetime(live) {} }
+        let resources = live.map { PHAssetResource.assetResources(for: $0) } ?? files
+        _ = try await LivePhotoArchive.stage(resources: resources, index: index, batchID: batch, inbox: inbox,
+                                              expectedID: expectedID)
     }
 }

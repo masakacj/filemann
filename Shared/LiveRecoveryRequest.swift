@@ -4,6 +4,7 @@ import Foundation
 struct LiveStillLocator: Codable, Equatable {
     let assetID: String?
     let capturedAt: Date?
+    var pairingID: UUID? = nil
 }
 
 /// Only a locator and a small reference image cross the process boundary.
@@ -17,6 +18,8 @@ struct LiveRecoveryRequest: Codable, Identifiable {
     let preview: Data?
     let created: Date
     var capturedAt: Date? = nil
+    // Embedded still/MOV content identifier, never a PHAsset.localIdentifier.
+    var pairingID: UUID? = nil
     var id: String { Self.key(batchID, index) }
 
     static func key(_ batch: UUID, _ index: Int) -> String {

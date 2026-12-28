@@ -40,6 +40,7 @@ struct LivePhotoLog {
             case .missingPair: return "缺少原图或配对视频"
             case .invalidPair: return "实况配对不符"
             case .incompatibleStill: return "静态图格式与原件不符"
+            case .differentSource: return "实况配对标识与分享图不同"
             }
         }
         if let issue = error as? FileMannMediaRepresentation.RepresentationError {
@@ -70,6 +71,7 @@ struct LivePhotoLog {
         let types = input.registeredTypeIdentifiers
         note("来源格式", [
             "实况声明": input.hasItemConformingToTypeIdentifier(LivePhotoArchive.identifier) ? 1 : 0,
+            "实况包": types.contains(LivePhotoArchive.bundleIdentifier) ? 1 : 0,
             "实况可加载": input.canLoadObject(ofClass: PHLivePhoto.self) ? 1 : 0,
             "HEIC": types.contains(where: FileMannMediaRepresentation.isHEICType) ? 1 : 0,
             "JPEG": types.contains(UTType.jpeg.identifier) ? 1 : 0,

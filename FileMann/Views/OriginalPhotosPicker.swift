@@ -29,7 +29,7 @@ struct OriginalPhotosPicker: UIViewControllerRepresentable {
         var config = PHPickerConfiguration(
             photoLibrary: PHPhotoLibrary.shared()
         )
-        config.filter = liveOnly ? .livePhotos : .any(of: [.images, .videos])
+        config.filter = liveOnly ? .images : .any(of: [.images, .videos])
         config.selectionLimit = 0
         config.selection = .ordered
         config.preferredAssetRepresentationMode = .current
@@ -101,11 +101,8 @@ struct OriginalPhotosPicker: UIViewControllerRepresentable {
                                     "实况标记": asset?.mediaSubtypes.contains(.photoLive) == true ? 1 : 0
                                 ])
                             }
-                            if let asset, asset.mediaSubtypes.contains(.photoLive) {
-                                _ = try await LivePhotoArchive.stage(
-                                    resources: PHAssetResource.assetResources(for: asset),
-                                    index: index + 1, batchID: nil, inbox: inbox
-                                )
+                            if let asset, liveOnly || asset.mediaSubtypes.contains(.photoLive) {
+                                try await LivePhotoRecovery.importPair(asset, in: inbox, index: index + 1)
                             } else if liveOnly || LivePhotoArchive.isLive(result.itemProvider) {
                                 _ = try await LivePhotoArchive.stage(
                                     provider: result.itemProvider, index: index + 1,
