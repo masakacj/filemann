@@ -29,7 +29,7 @@ struct LiveRecoveryView: View {
                     if !model.pendingLive.isEmpty {
                         Button("从相册匹配并补全") { matchAll() }
                             .disabled(busy)
-                        Text("仅用系统照片标识自动补全。缺少标识时，会按拍摄时间或在本机比对实况缩略图。候选需核对后确认，也可手动指定。")
+                        Text("只有系统照片标识精确匹配才会自动补全。其他候选请点开核对。下载的实况未列出时，可从全部照片选取原图。")
                         Text("优先读取原件，可能从 iCloud 下载。仅有完整编辑版时会标注。验证通过后新增原图与视频两个任务，已有静态副本会保留。")
                     }
                     if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
@@ -120,6 +120,9 @@ struct LiveRecoveryView: View {
                     if let name = choice.request.name { Text(name).font(.caption) }
                     Divider()
                     Text("相册中的实况").font(.headline)
+                    if let reason = messages[choice.request.id] {
+                        Text(reason).font(.subheadline).foregroundStyle(.orange)
+                    }
                     Text("请核对画面和时间。确认后会读取这张实况的静态图和配对 MOV。")
                         .font(.footnote).foregroundStyle(.secondary)
                     RecoverySuggestion(asset: choice.asset, confirm: {
@@ -165,7 +168,7 @@ struct LiveRecoveryView: View {
                 }
             }
         }
-        Button("手动指定对应实况") {
+        Button("从全部照片指定原图") {
             request.log.note("打开手动选择器")
             picker = request
         }
@@ -249,7 +252,8 @@ struct LiveRecoveryView: View {
             } else if confirmed, let provider {
                 request.log.note("通过系统选择器读取资源")
                 _ = try await LivePhotoArchive.stage(
-                    provider: provider, index: request.index, batchID: request.batchID, inbox: inbox
+                    provider: provider, index: request.index, batchID: request.batchID, inbox: inbox,
+                    expectedID: request.pairingID
                 )
             } else {
                 throw LivePhotoArchive.Issue.missingPair
@@ -321,7 +325,7 @@ private struct ReplacementPicker: UIViewControllerRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(finish) }
     func makeUIViewController(context: Context) -> PHPickerViewController {
         var config = PHPickerConfiguration(photoLibrary: .shared())
-        config.filter = .livePhotos
+        config.filter = .images
         config.selectionLimit = 1
         config.preferredAssetRepresentationMode = .current
         let picker = PHPickerViewController(configuration: config)

@@ -52,6 +52,10 @@ final class LivePhotoTests: XCTestCase {
         XCTAssertNotNil(reference.distance(to: local))
         XCTAssertNil(reference.distance(to: opposite))
         XCTAssertNil(reference.distance(to: portrait))
+        let rotated = UIImage(cgImage: try XCTUnwrap(render(size).cgImage), scale: 1, orientation: .right)
+        XCTAssertNotNil(reference.distance(to: try XCTUnwrap(LivePreview(rotated))))
+        let weak = try XCTUnwrap(reference.distance(to: opposite, includeWeak: true))
+        XCTAssertGreaterThan(weak, LivePreview.closeLimit)
     }
 
     func testPreviewSearchRejectsPlaceholdersAndUnreadableThumbnails() throws {
@@ -68,6 +72,24 @@ final class LivePhotoTests: XCTestCase {
         XCTAssertNil(reference("../IMAGE_0042.JPG"))
         XCTAssertEqual(reference("IMG_0042.JPG")?.stem, "img_0042")
         XCTAssertEqual(reference("img_0042.heic")?.stem, "img_0042")
+    }
+
+    func testLivePackageCannotReadSiblingSymlinksOrAmbiguousMedia() throws {
+        let package = root.appendingPathComponent("one.pvt", isDirectory: true)
+        try fm.createDirectory(at: package, withIntermediateDirectories: false)
+        let outside = root.appendingPathComponent("outside.mov")
+        try Data([1]).write(to: outside)
+        let file = package.appendingPathComponent("inside.jpg")
+        try Data([2]).write(to: file)
+        XCTAssertThrowsError(try LivePhotoArchive.copyPackage(file, into: inbox))
+        let video = package.appendingPathComponent("candidate.mov")
+        try fm.createSymbolicLink(at: video, withDestinationURL: outside)
+        XCTAssertThrowsError(try LivePhotoArchive.copyPackage(package, into: inbox))
+        try fm.removeItem(at: video)
+        try fm.copyItem(at: outside, to: video)
+        try fm.copyItem(at: outside, to: package.appendingPathComponent("another.mov"))
+        XCTAssertThrowsError(try LivePhotoArchive.copyPackage(package, into: inbox))
+        XCTAssertFalse(fm.fileExists(atPath: inbox.appendingPathComponent("candidate.mov").path))
     }
 
     func testRecoveryQueueCommitMustPrecedeReceiptCleanupAndPreserveOtherBatches() throws {
@@ -254,6 +276,37 @@ final class LivePhotoTests: XCTestCase {
         await writer.finishWriting()
         if let error = writer.error { throw error }
         return (photo, movie)
+    }
+
+    @MainActor func testDownloadHandoffKeepsApplePairIdentifierWithoutLoggingIt() async throws {
+        let id = UUID()
+        let (photo, _) = try await fixture(id: id.uuidString)
+        XCTAssertEqual(ShareStillReview.pairingIdentifier(at: photo), id)
+        let sender = NSItemProvider()
+        sender.registerFileRepresentation(
+            forTypeIdentifier: UTType.jpeg.identifier, fileOptions: [.openInPlace], visibility: .all
+        ) { completion in
+            completion(photo, true, nil)
+            return nil
+        }
+        sender.registerDataRepresentation(forTypeIdentifier: LivePhotoArchive.identifier, visibility: .all) {
+            $0(nil, CocoaError(.fileReadNoSuchFile))
+            return nil
+        }
+        let item = NSExtensionItem()
+        item.attachments = [sender]
+        let model = ShareImportModel(items: [item], inboxDirectory: { self.inbox }) { _ in }
+        model.start()
+        await model.work?.value
+        model.handOffLivePhotos()
+        await model.work?.value
+        let entry = try XCTUnwrap(LiveRecoveryRequest.read(in: inbox).first)
+        XCTAssertNil(entry.assetID)
+        XCTAssertNil(entry.capturedAt)
+        XCTAssertNotNil(entry.preview)
+        XCTAssertEqual(entry.pairingID, id)
+        let log = try LivePhotoLog.Store.shared.lines().joined(separator: "\n")
+        XCTAssertFalse(log.lowercased().contains(id.uuidString.lowercased()))
     }
 
     func testLivePackageWithoutSeparateMovieStagesOriginalPair() async throws {

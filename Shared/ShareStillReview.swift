@@ -19,6 +19,7 @@ final class ShareStillReview {
     private(set) var signature: FileMannMediaRepresentation.FileSignature?
     private(set) var details: String?
     private(set) var capturedAt: Date?
+    private(set) var pairingID: UUID?
     private var assetID: String?
     private var byteCount: Int?
     private var captureError: Error?
@@ -144,6 +145,7 @@ final class ShareStillReview {
     private func imageDetails(_ input: CGImageSource) -> String? {
         capturedAt = nil
         guard let properties = CGImageSourceCopyPropertiesAtIndex(input, 0, nil) as? [String: Any] else { return nil }
+        if isLiveStill { pairingID = Self.pairingIdentifier(properties) }
         var parts = [String]()
         let exif = properties[kCGImagePropertyExifDictionary as String] as? [String: Any]
         if let date = exif?[kCGImagePropertyExifDateTimeOriginal as String] as? String,
@@ -156,6 +158,22 @@ final class ShareStillReview {
             parts.append("\(width) × \(height)")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private static func pairingIdentifier(_ properties: [String: Any]) -> UUID? {
+        let maker = properties[kCGImagePropertyMakerAppleDictionary as String] as? [String: Any]
+        guard let value = maker?["17"] as? String else { return nil }
+        return UUID(uuidString: value)
+    }
+
+    static func pairingIdentifier(in source: CGImageSource?) -> UUID? {
+        guard let source,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] else { return nil }
+        return pairingIdentifier(properties)
+    }
+
+    static func pairingIdentifier(at file: URL) -> UUID? {
+        pairingIdentifier(in: CGImageSourceCreateWithURL(file as CFURL, nil))
     }
 
     private static func captureDate(_ exif: [String: Any]?) -> Date? {
@@ -206,7 +224,8 @@ final class ShareStillReview {
         let staged = try FileMannShareFileNaming.publishApprovedStill(
             from: file, name: name, signature: signature, isLiveStill: isLiveStill,
             selectionIndex: selectionIndex, batchID: batchID,
-            locator: isLiveStill ? LiveStillLocator(assetID: assetID, capturedAt: capturedAt) : nil, in: inbox
+            locator: isLiveStill ? LiveStillLocator(assetID: assetID, capturedAt: capturedAt,
+                                                    pairingID: pairingID) : nil, in: inbox
         )
         discard()
         return staged

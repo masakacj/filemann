@@ -19,6 +19,7 @@ struct LivePhotoPart: Codable, Equatable {
 /// into a UIImage or infer a relationship from matching filenames.
 enum LivePhotoArchive {
     static let identifier = "com.apple.live-photo"
+    static let bundleIdentifier = "com.apple.live-photo-bundle"
 
     /// Preserve only an unambiguous public PhotoKit locator across retries.
     final class Source {
@@ -40,7 +41,7 @@ enum LivePhotoArchive {
     }
 
     enum Issue: LocalizedError {
-        case missingPair, invalidPair, incompatibleStill
+        case missingPair, invalidPair, incompatibleStill, differentSource
 
         var errorDescription: String? {
             switch self {
@@ -50,12 +51,15 @@ enum LivePhotoArchive {
                 return "系统无法将这两个文件验证为同一张实况照片。请检查是否为未经转换的原始配对文件。"
             case .incompatibleStill:
                 return "实况静态图格式与原件不符，不能将转换后的副本当作可恢复的实况。"
+            case .differentSource:
+                return "这张照片与分享图的实况配对标识不同，请重新选择。"
             }
         }
     }
 
     static func isLive(_ provider: NSItemProvider) -> Bool {
         provider.hasItemConformingToTypeIdentifier(identifier) ||
+            provider.registeredTypeIdentifiers.contains(bundleIdentifier) ||
             provider.canLoadObject(ofClass: PHLivePhoto.self)
     }
 
@@ -96,7 +100,7 @@ enum LivePhotoArchive {
 
     static func stage(
         provider: NSItemProvider, index: Int, batchID: UUID?, inbox: URL,
-        review: ShareStillReview? = nil, source: Source? = nil
+        review: ShareStillReview? = nil, source: Source? = nil, expectedID: UUID? = nil
     ) async throws -> URL {
         let log = LivePhotoLog(batchID, index)
         log.provider(provider)
@@ -112,7 +116,7 @@ enum LivePhotoArchive {
                     source?.observe(resources.map(\.assetLocalIdentifier))
                     return try await stage(
                         resources: resources,
-                        index: index, batchID: batchID, inbox: inbox, review: review
+                        index: index, batchID: batchID, inbox: inbox, review: review, expectedID: expectedID
                     )
                 } catch is CancellationError {
                     throw CancellationError()
@@ -131,10 +135,22 @@ enum LivePhotoArchive {
             FileMannMediaRepresentation.isHEICType($0) ||
                 $0 == UTType.jpeg.identifier || $0 == UTType.image.identifier
         }
-        guard !photos.isEmpty,
-              let movieType = [UTType.quickTimeMovie, .movie, .video].first(where: {
-                  types.contains($0.identifier)
-              }) else {
+        let motionType = [UTType.quickTimeMovie, .movie, .video].first { types.contains($0.identifier) }
+        if types.contains(bundleIdentifier) || (motionType == nil && provider.hasItemConformingToTypeIdentifier(identifier)) {
+            let type = types.contains(bundleIdentifier) ? bundleIdentifier : identifier
+            do {
+                let pair = try await stagePackage(provider, type: type, index: index, batchID: batchID,
+                                                  inbox: inbox, expectedID: expectedID, log: log)
+                log.note("实况包验证后已成对暂存")
+                return pair
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                log.note("未从实况包取得配对", error: error)
+                if let issue = error as? Issue { failure = issue }
+            }
+        }
+        guard !photos.isEmpty, let movieType = motionType else {
             log.note("独立文件资源不全", ["可读图类型数": photos.count])
             throw failure
         }
@@ -186,6 +202,7 @@ enum LivePhotoArchive {
                 return url.lastPathComponent
             }
         }
+        try checkSource(image.0, expectedID: expectedID, log: log)
         _ = try await validate(photo: image.0, movie: movie, log: log)
         try Task.checkCancellation()
         let result = try publish(
@@ -197,11 +214,79 @@ enum LivePhotoArchive {
         return result
     }
 
+    /// A provider may advertise a single file package instead of a movie.
+    /// Read only direct members of the supplied directory, never siblings
+    /// of an ordinary JPEG. Its URL expires at the end of the callback.
+    private static func stagePackage(
+        _ provider: NSItemProvider, type: String, index: Int, batchID: UUID?,
+        inbox: URL, expectedID: UUID?, log: LivePhotoLog
+    ) async throws -> URL {
+        try Task.checkCancellation()
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let pair: (URL, URL) = try await withCheckedThrowingContinuation { continuation in
+            provider.loadInPlaceFileRepresentation(forTypeIdentifier: type) { url, _, error in
+                guard let url, url.isFileURL else {
+                    continuation.resume(throwing: error ?? Issue.missingPair)
+                    return
+                }
+                continuation.resume(with: Result {
+                    try FileMannMediaRepresentation.coordinatedRead(at: url) { package in
+                        try copyPackage(package, into: root)
+                    }
+                })
+            }
+        }
+        try Task.checkCancellation()
+        let (photo, movie) = pair
+        let heic = ["heic", "heif"].contains(photo.pathExtension.lowercased())
+        let signature = try FileMannMediaRepresentation.fileSignature(at: photo)
+        guard signature == (heic ? .heic : .jpeg) else { throw Issue.incompatibleStill }
+        try checkSource(photo, expectedID: expectedID, log: log)
+        _ = try await validate(photo: photo, movie: movie, log: log)
+        try Task.checkCancellation()
+        return try publish(photo: photo, movie: movie, photoName: photo.lastPathComponent,
+                           movieName: movie.lastPathComponent, photoType: heic ? UTType.heic.identifier : UTType.jpeg.identifier,
+                           index: index, batchID: batchID, inbox: inbox)
+    }
+
+    static func copyPackage(_ package: URL, into destination: URL) throws -> (URL, URL) {
+        let fm = FileManager.default
+        let info = try package.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard info.isDirectory == true, info.isSymbolicLink == false else { throw Issue.missingPair }
+        let entries = try fm.contentsOfDirectory(at: package, includingPropertiesForKeys: nil,
+                                                 options: .skipsHiddenFiles)
+        let photos = entries.filter { ["heic", "heif", "jpg", "jpeg"].contains($0.pathExtension.lowercased()) }
+        let videos = entries.filter { $0.pathExtension.lowercased() == "mov" }
+        guard photos.count == 1, videos.count == 1 else { throw Issue.missingPair }
+        func copy(_ file: URL) throws -> URL {
+            let flags = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+            guard flags.isRegularFile == true, flags.isSymbolicLink == false,
+                  (flags.fileSize ?? 0) > 0 else { throw Issue.missingPair }
+            let output = destination.appendingPathComponent(file.lastPathComponent)
+            try fm.copyItem(at: file, to: output)
+            return output
+        }
+        return try (copy(photos[0]), copy(videos[0]))
+    }
+
+    private static func checkSource(_ photo: URL, expectedID: UUID?, log: LivePhotoLog) throws {
+        guard let expectedID else { return }
+        guard let actual = ShareStillReview.pairingIdentifier(at: photo) else {
+            log.note("相册静态图无可核对的配对标识")
+            return
+        }
+        guard actual == expectedID else { throw Issue.differentSource }
+        log.note("静态图配对标识一致")
+    }
+
     /// Prefer the original pair. Apple also delivers edited-only pairs.
     /// Never mix versions or silently downgrade on a network failure.
     static func stage(
         resources: [PHAssetResource], index: Int, batchID: UUID?, inbox: URL,
-        review: ShareStillReview? = nil
+        review: ShareStillReview? = nil, expectedID: UUID? = nil
     ) async throws -> URL {
         let log = LivePhotoLog(batchID, index)
         log.resources(resources)
@@ -231,6 +316,7 @@ enum LivePhotoArchive {
             }
         }
         try Task.checkCancellation()
+        try checkSource(photo, expectedID: expectedID, log: log)
         guard let version, let clip = resources.first(where: { $0.type == version.movie }) else {
             throw Issue.missingPair
         }

@@ -170,7 +170,7 @@ enum ShareInbox {
                 result.pendingLive.append(LiveRecoveryRequest(
                     batchID: batch, index: index, assetID: task.liveLocator?.assetID, name: task.displayName,
                     details: nil, preview: nil, created: task.sourceModifiedAt ?? .distantPast,
-                    capturedAt: task.liveLocator?.capturedAt
+                    capturedAt: task.liveLocator?.capturedAt, pairingID: task.liveLocator?.pairingID
                 ))
             }
         }

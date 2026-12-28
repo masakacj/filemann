@@ -184,7 +184,7 @@ struct TransferQueueView: View {
                         Label("从相册导入实况原件", systemImage: "livephoto")
                     }
                     .disabled(requestingLiveAccess)
-                    Text("授权后优先读取相册原件，可能从 iCloud 下载。也可仅使用系统选择器。原图和 MOV 两项均归档后，在 NAS 打开原图即可恢复。")
+                    Text("实况导入会显示全部照片，便于选择下载的实况。仅收取可验证的原图与 MOV，可能从 iCloud 下载。两项均归档后，在 NAS 打开原图即可恢复。")
                         .font(.caption).foregroundStyle(.secondary)
 
                     HStack {

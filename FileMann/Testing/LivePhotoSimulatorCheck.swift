@@ -134,12 +134,34 @@ struct LivePhotoSimulatorCheck: View {
             batchID: batch.id, index: 1, assetID: nil, name: original,
             details: nil, preview: cropped, created: Date()
         )
-        guard case .suggestions(let byName, _) = await LivePhotoRecovery.lookup(named),
+        guard case .suggestions(let byName, let nameReason) = await LivePhotoRecovery.lookup(named),
+              nameReason?.contains("同名") == true,
               byName.contains(where: { $0.localIdentifier == asset.localIdentifier }) else {
             throw NSError(domain: "RecoveryCheck", code: 2, userInfo: [
                 NSLocalizedDescriptionKey: "A changed preview hid a same-name Live Photo"
             ])
         }
+        guard let embedded = ShareStillReview.pairingIdentifier(at: folder.appendingPathComponent(".pair.JPG")) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        var download = LiveRecoveryRequest(batchID: batch.id, index: 1, assetID: nil, name: nil,
+                                           details: "320 × 240", preview: thumb, created: Date(), pairingID: embedded)
+        guard case .suggestions(let verified, let reason) = await LivePhotoRecovery.lookup(download),
+              reason?.contains("配对标识一致") == true,
+              verified.first?.localIdentifier == asset.localIdentifier else {
+            throw NSError(domain: "RecoveryCheck", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "Embedded pair identifier not found on the local asset"
+            ])
+        }
+        download.pairingID = UUID()
+        guard case .suggestions(let excluded, _) = await LivePhotoRecovery.lookup(download),
+              !excluded.contains(where: { $0.localIdentifier == asset.localIdentifier }) else {
+            throw LivePhotoArchive.Issue.invalidPair
+        }
+        do {
+            try await LivePhotoRecovery.stage(download, asset: asset, in: inbox, confirmed: true)
+            throw CocoaError(.fileWriteUnknown)
+        } catch LivePhotoArchive.Issue.differentSource {}
         try LiveRecoveryRequest.save([request], in: inbox)
         try await LivePhotoRecovery.stage(request, asset: exact, in: inbox)
         var saved = Data()
@@ -165,6 +187,7 @@ struct LivePhotoSimulatorCheck: View {
         guard ["系统标识精确匹配", "可读预览=1", "本机实况候选", "选用原始配对", "系统配对验证通过", "队列已保存实况配对"]
                 .allSatisfy({ text.contains($0) }),
               !text.contains(asset.localIdentifier),
+              !text.contains(embedded.uuidString),
               !resources.contains(where: { text.contains($0.originalFilename) }) else {
             throw CocoaError(.fileReadCorruptFile)
         }
