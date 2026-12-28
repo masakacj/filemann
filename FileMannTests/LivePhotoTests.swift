@@ -256,6 +256,44 @@ final class LivePhotoTests: XCTestCase {
         return (photo, movie)
     }
 
+    func testLivePackageWithoutSeparateMovieStagesOriginalPair() async throws {
+        let (photo, movie) = try await fixture(id: UUID().uuidString)
+        let package = root.appendingPathComponent("IMG_0123.pvt", isDirectory: true)
+        try fm.createDirectory(at: package, withIntermediateDirectories: false)
+        try fm.copyItem(at: photo, to: package.appendingPathComponent("IMG_0123.JPG"))
+        try fm.copyItem(at: movie, to: package.appendingPathComponent("IMG_0123.MOV"))
+        try Data().write(to: package.appendingPathComponent("metadata.plist"))
+        let sender = NSItemProvider()
+        sender.registerFileRepresentation(
+            forTypeIdentifier: "com.apple.live-photo-bundle", fileOptions: [.openInPlace], visibility: .all
+        ) { complete in
+            complete(package, true, nil)
+            return nil
+        }
+        sender.registerFileRepresentation(
+            forTypeIdentifier: UTType.jpeg.identifier, fileOptions: [.openInPlace], visibility: .all
+        ) { complete in
+            complete(photo, true, nil)
+            return nil
+        }
+        XCTAssertFalse(sender.registeredTypeIdentifiers.contains(UTType.quickTimeMovie.identifier))
+        let batch = try ShareBatch.begin(received: 1, in: inbox)
+        _ = try await ShareStillReview.receive(
+            sender, index: 1, batchID: batch.id, inbox: inbox,
+            filenameHint: nil, isLive: LivePhotoArchive.isLive(sender)
+        )
+        let result = try ShareInbox.ingest(from: inbox, existing: []) { _ in }
+        XCTAssertEqual(result.livePhotos, 1, "MOV inside a Live Photo package must reach the queue")
+        XCTAssertEqual(result.added.count, 2)
+        XCTAssertEqual(Set(result.added.map(\.remoteFileName)), ["IMG_0123.JPG", "IMG_0123.MOV"])
+        for task in result.added {
+            let path = try XCTUnwrap(task.sourceRelativePath)
+            let part = try XCTUnwrap(task.livePart)
+            XCTAssertEqual(try Data(contentsOf: inbox.appendingPathComponent(path)),
+                           try Data(contentsOf: part.role == .still ? photo : movie))
+        }
+    }
+
     func testPhotoKitRoundTripAndRejectMismatchedPair() async throws {
         let (photo, movie) = try await fixture(id: UUID().uuidString)
         let (_, other) = try await fixture(id: UUID().uuidString)
