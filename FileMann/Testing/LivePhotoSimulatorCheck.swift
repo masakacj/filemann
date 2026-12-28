@@ -123,6 +123,23 @@ struct LivePhotoSimulatorCheck: View {
             throw CocoaError(.fileWriteUnknown)
         } catch LivePhotoArchive.Issue.invalidPair {}
         try await verifyPreviewBatch(asset, jpeg: thumb)
+        // A square presentation can differ from the camera aspect ratio.
+        // The original filename is still useful for a user-confirmed suggestion.
+        guard let original = resources.first(where: { $0.type == .photo })?.originalFilename,
+              let crop = cg.cropping(to: CGRect(x: 35, y: 25, width: 100, height: 100)),
+              let cropped = UIImage(cgImage: crop).jpegData(compressionQuality: 0.72) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let named = LiveRecoveryRequest(
+            batchID: batch.id, index: 1, assetID: nil, name: original,
+            details: nil, preview: cropped, created: Date()
+        )
+        guard case .suggestions(let byName, _) = await LivePhotoRecovery.lookup(named),
+              byName.contains(where: { $0.localIdentifier == asset.localIdentifier }) else {
+            throw NSError(domain: "RecoveryCheck", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "A changed preview hid a same-name Live Photo"
+            ])
+        }
         try LiveRecoveryRequest.save([request], in: inbox)
         try await LivePhotoRecovery.stage(request, asset: exact, in: inbox)
         var saved = Data()
