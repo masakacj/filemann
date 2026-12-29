@@ -29,7 +29,7 @@ struct LiveRecoveryView: View {
                     if !model.pendingLive.isEmpty {
                         Button("从相册匹配并补全") { matchAll() }
                             .disabled(busy)
-                        Text("只有系统照片标识精确匹配才会自动补全。其他候选请点开核对。下载的实况未列出时，可从全部照片选取原图。")
+                        Text("只有系统照片标识精确匹配才会自动补全。其他候选请点开核对。若照片已隐藏且无法选取，可在「照片」中暂时取消隐藏，补全后再隐藏。")
                         Text("优先读取原件，可能从 iCloud 下载。仅有完整编辑版时会标注。验证通过后新增原图与视频两个任务，已有静态副本会保留。")
                     }
                     if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
@@ -150,7 +150,8 @@ struct LiveRecoveryView: View {
                 if let name = request.name { Text(name) }
                 if let details = request.details { Text(details) }
                 if kept != nil { Text("队列已有静态图").foregroundStyle(.orange) }
-                Text(request.assetID == nil ? "无可用照片标识" : "可尝试按标识读取")
+                Text(request.assetID != nil ? "可按系统照片标识读取" :
+                     (request.pairingID != nil ? "有实况配对标识，需核对候选" : "无可用系统照片标识"))
                     .foregroundStyle(.secondary)
             }.font(.caption)
         }
