@@ -246,7 +246,7 @@ enum LivePhotoArchive {
         defer { try? fm.removeItem(at: root) }
         func readPackage(asItem: Bool) async throws -> (URL, URL) {
             try await withCheckedThrowingContinuation { continuation in
-                func receive(_ url: URL?, _ error: Error?) {
+                @Sendable func receive(_ url: URL?, _ error: Error?) {
                     guard let url, url.isFileURL else {
                         continuation.resume(throwing: error ?? Issue.missingPair)
                         return
@@ -346,12 +346,13 @@ enum LivePhotoArchive {
             log.note("图像与视频的资源标识不同")
             throw Issue.invalidPair
         }
-        try await readResource(clip, to: movie, log: log, motion: true)
         let result = try await stagePair(
             photo: photo, movie: movie, photoName: still.originalFilename,
             movieName: clip.originalFilename, declaredHEIC: requestedHEIC, index: index,
             batchID: batchID, inbox: inbox, expectedID: expectedID, edited: version == .edited
-        )
+        ) {
+            try await readResource(clip, to: movie, log: log, motion: true)
+        }
         published = true
         log.note("相册实况已成对暂存")
         return result
@@ -362,7 +363,8 @@ enum LivePhotoArchive {
     /// Correct the label only after checking the embedded ID and the actual pair.
     static func stagePair(
         photo: URL, movie: URL, photoName: String, movieName: String, declaredHEIC: Bool,
-        index: Int, batchID: UUID?, inbox: URL, expectedID: UUID?, edited: Bool = false
+        index: Int, batchID: UUID?, inbox: URL, expectedID: UUID?, edited: Bool = false,
+        fetchMovie: () async throws -> Void = {}
     ) async throws -> URL {
         try Task.checkCancellation()
         let log = LivePhotoLog(batchID, index)
@@ -394,6 +396,9 @@ enum LivePhotoArchive {
                 try FileManager.default.copyItem(at: photo, to: file)
             }
         }
+        // Reject a conflicting still before downloading its movie from iCloud.
+        try Task.checkCancellation()
+        try await fetchMovie()
         _ = try await validate(photo: file, movie: movie, log: log)
         try Task.checkCancellation()
         return try publish(

@@ -374,18 +374,21 @@ final class LivePhotoTests: XCTestCase {
             .image { context in context.fill(CGRect(x: 0, y: 0, width: 16, height: 16)) }
             .jpegData(compressionQuality: 0.9))
         try untagged.write(to: temp)
+        var movieRequests = 0
         func stage() async throws {
             _ = try await LivePhotoArchive.stagePair(
                 photo: temp, movie: movie, photoName: "download.JPG", movieName: "download.MOV",
                 declaredHEIC: true, index: 1, batchID: nil, inbox: inbox, expectedID: id
-            )
+            ) { movieRequests += 1 }
         }
         do {
             try await stage()
             XCTFail("accepted untagged JPEG under HEIC declaration")
         } catch LivePhotoArchive.Issue.incompatibleStill {}
+        XCTAssertEqual(movieRequests, 0)
         try Data(contentsOf: photo).write(to: temp)
         try await stage()
+        XCTAssertEqual(movieRequests, 1)
         let tasks = try ShareInbox.ingest(from: inbox, existing: []) { _ in }.added
         XCTAssertEqual(Set(tasks.map(\.remoteFileName)), ["download.JPG", "download.MOV"])
         XCTAssertEqual(tasks.count, 2)
