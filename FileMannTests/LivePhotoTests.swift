@@ -310,10 +310,18 @@ final class LivePhotoTests: XCTestCase {
     }
 
     func testLivePackageWithoutSeparateMovieStagesOriginalPair() async throws {
+        try await checkLivePackage(stillName: "IMG_0123.JPG")
+    }
+
+    func testLivePackageUsesActualJPEGWhenOriginalIsNamedHEIC() async throws {
+        try await checkLivePackage(stillName: "IMG_0123.HEIC")
+    }
+
+    private func checkLivePackage(stillName: String) async throws {
         let (photo, movie) = try await fixture(id: UUID().uuidString)
         let package = root.appendingPathComponent("IMG_0123.pvt", isDirectory: true)
         try fm.createDirectory(at: package, withIntermediateDirectories: false)
-        try fm.copyItem(at: photo, to: package.appendingPathComponent("IMG_0123.JPG"))
+        try fm.copyItem(at: photo, to: package.appendingPathComponent(stillName))
         try fm.copyItem(at: movie, to: package.appendingPathComponent("IMG_0123.MOV"))
         try Data().write(to: package.appendingPathComponent("metadata.plist"))
         let sender = NSItemProvider()
@@ -345,6 +353,43 @@ final class LivePhotoTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: inbox.appendingPathComponent(path)),
                            try Data(contentsOf: part.role == .still ? photo : movie))
         }
+    }
+
+    func testSplitLivePhotoUsesPairedJPEGOnlyWithMatchingSourceAndMovie() async throws {
+        let id = UUID()
+        let (photo, movie) = try await fixture(id: id.uuidString)
+        let (_, other) = try await fixture(id: UUID().uuidString)
+        let file = root.appendingPathComponent("IMG_0123.HEIC")
+        try fm.copyItem(at: photo, to: file)
+        func stage(_ clip: URL, expectedID: UUID) async throws {
+            let sender = NSItemProvider()
+            sender.suggestedName = file.lastPathComponent
+            for (type, url) in [(UTType.heic, file), (UTType.quickTimeMovie, clip)] {
+                sender.registerFileRepresentation(
+                    forTypeIdentifier: type.identifier, fileOptions: [.openInPlace], visibility: .all
+                ) { complete in
+                    complete(url, true, nil)
+                    return nil
+                }
+            }
+            _ = try await LivePhotoArchive.stage(provider: sender, index: 1, batchID: nil,
+                                                  inbox: inbox, expectedID: expectedID)
+        }
+        do {
+            try await stage(movie, expectedID: UUID())
+            XCTFail("accepted a different source")
+        } catch LivePhotoArchive.Issue.differentSource {}
+        do {
+            try await stage(other, expectedID: id)
+            XCTFail("accepted an unrelated movie")
+        } catch LivePhotoArchive.Issue.invalidPair {}
+        try await stage(movie, expectedID: id)
+        let tasks = try ShareInbox.ingest(from: inbox, existing: []) { _ in }.added
+        XCTAssertEqual(tasks.count, 2)
+        let still = try XCTUnwrap(tasks.first { $0.livePart?.role == .still })
+        XCTAssertEqual(still.remoteFileName, "IMG_0123.JPG")
+        let path = try XCTUnwrap(still.sourceRelativePath)
+        XCTAssertEqual(try Data(contentsOf: inbox.appendingPathComponent(path)), try Data(contentsOf: photo))
     }
 
     func testPhotoKitRoundTripAndRejectMismatchedPair() async throws {
