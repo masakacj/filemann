@@ -317,7 +317,11 @@ final class LivePhotoTests: XCTestCase {
         try await checkLivePackage(stillName: "IMG_0123.HEIC")
     }
 
-    private func checkLivePackage(stillName: String) async throws {
+    func testLiveDeclarationCanDeliverPairAsGenericFilePackage() async throws {
+        try await checkLivePackage(stillName: "IMG_0123.JPG", asItem: true)
+    }
+
+    private func checkLivePackage(stillName: String, asItem: Bool = false) async throws {
         let (photo, movie) = try await fixture(id: UUID().uuidString)
         let package = root.appendingPathComponent("IMG_0123.pvt", isDirectory: true)
         try fm.createDirectory(at: package, withIntermediateDirectories: false)
@@ -326,10 +330,17 @@ final class LivePhotoTests: XCTestCase {
         try Data().write(to: package.appendingPathComponent("metadata.plist"))
         let sender = NSItemProvider()
         sender.registerFileRepresentation(
-            forTypeIdentifier: "com.apple.live-photo-bundle", fileOptions: [.openInPlace], visibility: .all
+            forTypeIdentifier: asItem ? UTType.item.identifier : LivePhotoArchive.bundleIdentifier,
+            fileOptions: [.openInPlace], visibility: .all
         ) { complete in
             complete(package, true, nil)
             return nil
+        }
+        if asItem {
+            sender.registerDataRepresentation(forTypeIdentifier: LivePhotoArchive.identifier, visibility: .all) {
+                $0(nil, CocoaError(.fileReadNoSuchFile))
+                return nil
+            }
         }
         sender.registerFileRepresentation(
             forTypeIdentifier: UTType.jpeg.identifier, fileOptions: [.openInPlace], visibility: .all
@@ -348,6 +359,37 @@ final class LivePhotoTests: XCTestCase {
         XCTAssertEqual(result.added.count, 2)
         XCTAssertEqual(Set(result.added.map(\.remoteFileName)), ["IMG_0123.JPG", "IMG_0123.MOV"])
         for task in result.added {
+            let path = try XCTUnwrap(task.sourceRelativePath)
+            let part = try XCTUnwrap(task.livePart)
+            XCTAssertEqual(try Data(contentsOf: inbox.appendingPathComponent(path)),
+                           try Data(contentsOf: part.role == .still ? photo : movie))
+        }
+    }
+
+    func testAlbumPairCorrectsHEICResourceTypeWithoutChangingJPEGBytes() async throws {
+        let id = UUID()
+        let (photo, movie) = try await fixture(id: id.uuidString)
+        let temp = root.appendingPathComponent("image.heic")
+        let untagged = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16))
+            .image { context in context.fill(CGRect(x: 0, y: 0, width: 16, height: 16)) }
+            .jpegData(compressionQuality: 0.9))
+        try untagged.write(to: temp)
+        func stage() async throws {
+            _ = try await LivePhotoArchive.stagePair(
+                photo: temp, movie: movie, photoName: "download.JPG", movieName: "download.MOV",
+                declaredHEIC: true, index: 1, batchID: nil, inbox: inbox, expectedID: id
+            )
+        }
+        do {
+            try await stage()
+            XCTFail("accepted untagged JPEG under HEIC declaration")
+        } catch LivePhotoArchive.Issue.incompatibleStill {}
+        try Data(contentsOf: photo).write(to: temp)
+        try await stage()
+        let tasks = try ShareInbox.ingest(from: inbox, existing: []) { _ in }.added
+        XCTAssertEqual(Set(tasks.map(\.remoteFileName)), ["download.JPG", "download.MOV"])
+        XCTAssertEqual(tasks.count, 2)
+        for task in tasks {
             let path = try XCTUnwrap(task.sourceRelativePath)
             let part = try XCTUnwrap(task.livePart)
             XCTAssertEqual(try Data(contentsOf: inbox.appendingPathComponent(path)),

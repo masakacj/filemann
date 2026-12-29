@@ -50,7 +50,7 @@ enum LivePhotoArchive {
             case .invalidPair:
                 return "系统无法将这两个文件验证为同一张实况照片。请检查是否为未经转换的原始配对文件。"
             case .incompatibleStill:
-                return "实况静态图格式与原件不符，不能将转换后的副本当作可恢复的实况。"
+                return "无法确认实况静态图的格式或配对标识，未将它与视频一起保存。"
             case .differentSource:
                 return "这张照片与分享图的实况配对标识不同，请重新选择。"
             }
@@ -158,35 +158,11 @@ enum LivePhotoArchive {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let hint = provider.suggestedName
-        let image = try await FileMannMediaRepresentation.withProviderFile(
-            provider, restrictedTo: photos
-        ) { url, type -> (URL, String, String) in
-            try FileMannMediaRepresentation.coordinatedRead(at: url) { source in
-                let signature: FileMannMediaRepresentation.FileSignature
-                do {
-                    signature = try FileMannMediaRepresentation.verifyOriginalRepresentation(
-                        at: source, typeIdentifier: type, suggestedName: hint
-                    )
-                } catch {
-                    // This representation may disappear as soon as we return.
-                    review?.capture(source, sourceName: url.lastPathComponent)
-                    throw error
-                }
-                guard signature == .jpeg || signature == .heic else { throw Issue.incompatibleStill }
-                let copy = root.appendingPathComponent(signature == .heic ? "image.heic" : "image.jpg")
-                let name = FileMannShareFileNaming.resolveStagedName(
-                    suggestedName: hint, sourceFilename: url.lastPathComponent,
-                    typeIdentifier: type, signature: signature
-                )
-                try FileManager.default.copyItem(at: source, to: copy)
-                return (copy, name?.value ?? url.lastPathComponent, type)
-            }
-        }
+        let image = try await readStill(provider, types: photos, into: root, review: review)
         var published = false
         defer {
             if !published && !Task.isCancelled {
-                review?.capture(image.0, sourceName: image.1)
+                review?.capture(image.url, sourceName: image.name)
             }
         }
         let movie = root.appendingPathComponent("movie.mov")
@@ -202,16 +178,58 @@ enum LivePhotoArchive {
                 return url.lastPathComponent
             }
         }
-        try checkSource(image.0, expectedID: expectedID, log: log)
-        _ = try await validate(photo: image.0, movie: movie, log: log)
-        try Task.checkCancellation()
-        let result = try publish(
-            photo: image.0, movie: movie, photoName: image.1, movieName: movieName,
-            photoType: image.2, index: index, batchID: batchID, inbox: inbox
+        let result = try await stagePair(
+            photo: image.url, movie: movie, photoName: image.name, movieName: movieName,
+            declaredHEIC: image.declaredHEIC, index: index, batchID: batchID, inbox: inbox, expectedID: expectedID
         )
         published = true
         log.note("独立文件验证后已成对暂存")
         return result
+    }
+
+    /// Keep a tagged JPEG privately while the provider retries the preferred
+    /// HEIC. Only a verified pair can publish it without still-only approval.
+    private static func readStill(
+        _ provider: NSItemProvider, types: [String], into root: URL, review: ShareStillReview?
+    ) async throws -> (url: URL, name: String, declaredHEIC: Bool) {
+        let hint = provider.suggestedName
+        var taggedJPEG: (URL, String, Bool)?
+        do {
+            return try await FileMannMediaRepresentation.withProviderFile(
+                provider, restrictedTo: types
+            ) { url, type in
+                try FileMannMediaRepresentation.coordinatedRead(at: url) { source in
+                    let signature: FileMannMediaRepresentation.FileSignature
+                    do {
+                        signature = try FileMannMediaRepresentation.verifyOriginalRepresentation(
+                            at: source, typeIdentifier: type, suggestedName: hint
+                        )
+                    } catch FileMannMediaRepresentation.RepresentationError.convertedHEICToJPEG {
+                        review?.capture(source, sourceName: url.lastPathComponent)
+                        if taggedJPEG == nil, ShareStillReview.pairingIdentifier(at: source) != nil {
+                            let copy = root.appendingPathComponent("image.jpg")
+                            try FileManager.default.copyItem(at: source, to: copy)
+                            let name = FileMannShareFileNaming.compatibilityJPEGName(
+                                suggestedName: hint, sourceName: url.lastPathComponent
+                            )
+                            taggedJPEG = (copy, name?.value ?? url.lastPathComponent, true)
+                        }
+                        throw FileMannMediaRepresentation.RepresentationError.convertedHEICToJPEG
+                    }
+                    guard signature == .jpeg || signature == .heic else { throw Issue.incompatibleStill }
+                    let copy = root.appendingPathComponent(signature == .heic ? "image.heic" : "image.jpg")
+                    let name = FileMannShareFileNaming.resolveStagedName(
+                        suggestedName: hint, sourceFilename: url.lastPathComponent,
+                        typeIdentifier: type, signature: signature
+                    )
+                    try FileManager.default.copyItem(at: source, to: copy)
+                    return (copy, name?.value ?? url.lastPathComponent, signature == .heic)
+                }
+            }
+        } catch FileMannMediaRepresentation.RepresentationError.convertedHEICToJPEG {
+            if let taggedJPEG { return taggedJPEG }
+            throw FileMannMediaRepresentation.RepresentationError.convertedHEICToJPEG
+        }
     }
 
     /// A provider may advertise a single file package instead of a movie.
@@ -226,30 +244,45 @@ enum LivePhotoArchive {
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: root) }
-        let pair: (URL, URL) = try await withCheckedThrowingContinuation { continuation in
-            provider.loadInPlaceFileRepresentation(forTypeIdentifier: type) { url, _, error in
-                guard let url, url.isFileURL else {
-                    continuation.resume(throwing: error ?? Issue.missingPair)
-                    return
-                }
-                continuation.resume(with: Result {
-                    try FileMannMediaRepresentation.coordinatedRead(at: url) { package in
-                        try copyPackage(package, into: root)
+        func readPackage(asItem: Bool) async throws -> (URL, URL) {
+            try await withCheckedThrowingContinuation { continuation in
+                func receive(_ url: URL?, _ error: Error?) {
+                    guard let url, url.isFileURL else {
+                        continuation.resume(throwing: error ?? Issue.missingPair)
+                        return
                     }
-                })
+                    continuation.resume(with: Result {
+                        try FileMannMediaRepresentation.coordinatedRead(at: url) { package in
+                            try copyPackage(package, into: root)
+                        }
+                    })
+                }
+                if asItem {
+                    provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier, completionHandler: receive)
+                } else {
+                    provider.loadInPlaceFileRepresentation(forTypeIdentifier: type) { url, _, error in
+                        receive(url, error)
+                    }
+                }
             }
+        }
+        let pair: (URL, URL)
+        do {
+            pair = try await readPackage(asItem: false)
+        } catch {
+            try Task.checkCancellation()
+            guard provider.hasItemConformingToTypeIdentifier(UTType.item.identifier),
+                  try fm.contentsOfDirectory(atPath: root.path).isEmpty else { throw error }
+            log.note("实况包未直接交付，尝试读取通用文件包", error: error)
+            pair = try await readPackage(asItem: true)
         }
         try Task.checkCancellation()
         let (photo, movie) = pair
         let heic = ["heic", "heif"].contains(photo.pathExtension.lowercased())
-        let signature = try FileMannMediaRepresentation.fileSignature(at: photo)
-        guard signature == (heic ? .heic : .jpeg) else { throw Issue.incompatibleStill }
-        try checkSource(photo, expectedID: expectedID, log: log)
-        _ = try await validate(photo: photo, movie: movie, log: log)
-        try Task.checkCancellation()
-        return try publish(photo: photo, movie: movie, photoName: photo.lastPathComponent,
-                           movieName: movie.lastPathComponent, photoType: heic ? UTType.heic.identifier : UTType.jpeg.identifier,
-                           index: index, batchID: batchID, inbox: inbox)
+        return try await stagePair(
+            photo: photo, movie: movie, photoName: photo.lastPathComponent, movieName: movie.lastPathComponent,
+            declaredHEIC: heic, index: index, batchID: batchID, inbox: inbox, expectedID: expectedID
+        )
     }
 
     static func copyPackage(_ package: URL, into destination: URL) throws -> (URL, URL) {
@@ -270,16 +303,6 @@ enum LivePhotoArchive {
             return output
         }
         return try (copy(photos[0]), copy(videos[0]))
-    }
-
-    private static func checkSource(_ photo: URL, expectedID: UUID?, log: LivePhotoLog) throws {
-        guard let expectedID else { return }
-        guard let actual = ShareStillReview.pairingIdentifier(at: photo) else {
-            log.note("相册静态图无可核对的配对标识")
-            return
-        }
-        guard actual == expectedID else { throw Issue.differentSource }
-        log.note("静态图配对标识一致")
     }
 
     /// Prefer the original pair. Apple also delivers edited-only pairs.
@@ -316,7 +339,6 @@ enum LivePhotoArchive {
             }
         }
         try Task.checkCancellation()
-        try checkSource(photo, expectedID: expectedID, log: log)
         guard let version, let clip = resources.first(where: { $0.type == version.movie }) else {
             throw Issue.missingPair
         }
@@ -325,22 +347,59 @@ enum LivePhotoArchive {
             throw Issue.invalidPair
         }
         try await readResource(clip, to: movie, log: log, motion: true)
-        try Task.checkCancellation()
-        let signature = try FileMannMediaRepresentation.fileSignature(at: photo)
-        guard signature == .heic || (!requestedHEIC && signature == .jpeg) else {
-            log.note("图像格式与原件不符", ["要求HEIC": requestedHEIC ? 1 : 0, "收到JPEG": signature == .jpeg ? 1 : 0])
-            throw Issue.incompatibleStill
-        }
-        _ = try await validate(photo: photo, movie: movie, log: log)
-        try Task.checkCancellation()
-        let result = try publish(
+        let result = try await stagePair(
             photo: photo, movie: movie, photoName: still.originalFilename,
-            movieName: clip.originalFilename, photoType: type, index: index,
-            batchID: batchID, inbox: inbox, edited: version == .edited
+            movieName: clip.originalFilename, declaredHEIC: requestedHEIC, index: index,
+            batchID: batchID, inbox: inbox, expectedID: expectedID, edited: version == .edited
         )
         published = true
         log.note("相册实况已成对暂存")
         return result
+    }
+
+    /// All inputs are private temporary files. A downloaded Live Photo can
+    /// have a JPEG original despite a HEIC resource type or original filename.
+    /// Correct the label only after checking the embedded ID and the actual pair.
+    static func stagePair(
+        photo: URL, movie: URL, photoName: String, movieName: String, declaredHEIC: Bool,
+        index: Int, batchID: UUID?, inbox: URL, expectedID: UUID?, edited: Bool = false
+    ) async throws -> URL {
+        try Task.checkCancellation()
+        let log = LivePhotoLog(batchID, index)
+        let signature = try FileMannMediaRepresentation.fileSignature(at: photo)
+        guard signature == .jpeg || signature == .heic else { throw Issue.incompatibleStill }
+        let heic = signature == .heic
+        if expectedID != nil || declaredHEIC != heic {
+            if let actual = ShareStillReview.pairingIdentifier(at: photo) {
+                if let expectedID {
+                    guard expectedID == actual else { throw Issue.differentSource }
+                    log.note("静态图配对标识一致")
+                }
+            } else {
+                log.note("静态图无可核对的配对标识")
+                if declaredHEIC != heic { throw Issue.incompatibleStill }
+            }
+        }
+        let type = heic ? UTType.heic.identifier : UTType.jpeg.identifier
+        var file = photo
+        var name = photoName
+        if declaredHEIC != heic {
+            log.note("声明与实况静态图格式不同，按文件内容验证", ["实际JPEG": heic ? 0 : 1])
+            name = FileMannShareFileNaming.resolveStagedName(
+                suggestedName: photoName, sourceFilename: nil, typeIdentifier: type, signature: signature
+            )?.value ?? ""
+            let ext = heic ? "heic" : "jpg"
+            if photo.pathExtension.lowercased() != ext {
+                file = photo.deletingPathExtension().appendingPathExtension(ext)
+                try FileManager.default.copyItem(at: photo, to: file)
+            }
+        }
+        _ = try await validate(photo: file, movie: movie, log: log)
+        try Task.checkCancellation()
+        return try publish(
+            photo: file, movie: movie, photoName: name, movieName: movieName, photoType: type,
+            index: index, batchID: batchID, inbox: inbox, edited: edited
+        )
     }
 
     private static func readResource(

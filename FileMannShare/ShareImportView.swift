@@ -90,7 +90,7 @@ struct ShareImportView: View {
                         Text("还有 \(model.issues.count - model.pendingStills) 项没有可保留的文件，需重新选择。")
                     }
                     if model.hasLiveIssues {
-                        Text("转交后请打开 FileMann「传输 → 待补全实况」。仅记录序号、可用标识和小图等定位信息。选择只留静态图会缺少动态和声音。")
+                        Text("这次未能从分享中取得可验证的原图和 MOV。转交后请打开 FileMann「传输 → 待补全实况」。仅记录序号、可用标识和小图等定位信息。只留静态图会缺少动态和声音。")
                             .font(.footnote).foregroundStyle(.orange)
                     }
                     Text("点按查看大图。可在「照片 → 分享 → 选项 → 格式」选择「当前」后补选缺项。")
