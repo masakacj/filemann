@@ -1,9 +1,16 @@
 import SwiftUI
 import UIKit
+import Photos
 
 struct ShareImportView: View {
     @ObservedObject var model: ShareImportModel
     @State private var selected: ShareIssue?
+    private struct Choice: Identifiable {
+        let issue: ShareIssue
+        let asset: PHAsset
+        let id = UUID()
+    }
+    @State private var choice: Choice?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -12,7 +19,7 @@ struct ShareImportView: View {
                 Text("iOS 已交付 \(model.received) 项，请核对选择数量。")
                 Text("优先读取原格式。若只能取得 JPEG 副本，会先让你预览并决定是否保留。")
                     .foregroundStyle(.secondary)
-                Text("实况需要原图和配对 MOV。已识别的实况缺件时，可以交给 FileMann 从相册补全。")
+                Text("实况需要原图和配对 MOV。已识别的实况缺件时，可在此从相册匹配补全。")
                     .font(.footnote).foregroundStyle(.secondary)
                 if !model.message.isEmpty {
                     Text(model.message).foregroundStyle(.orange)
@@ -26,21 +33,50 @@ struct ShareImportView: View {
             } else {
                 Spacer(minLength: 0)
                 Text(model.message)
-                ProgressView(value: model.progress)
+                if model.phase == .recovering {
+                    ProgressView()
+                } else {
+                    ProgressView(value: model.progress)
+                }
                 Text("已暂存 \(model.staged)/\(model.received) 项")
                     .font(.subheadline).foregroundStyle(.secondary)
                 if model.liveCount > 0 {
                     Text("含 \(model.liveCount) 组实况原件").font(.subheadline)
                 }
                 Spacer(minLength: 0)
-                if model.phase == .reading {
+                if model.phase == .matching {
+                    Button("停止查找") { model.stopMatching() }
+                } else if model.phase == .reading {
                     Button("停止并保留已暂存项目") { model.close() }
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(20)
-        .interactiveDismissDisabled(model.phase == .reading || model.phase == .saving || model.pendingStills > 0 || model.hasLiveIssues)
+        .interactiveDismissDisabled(model.phase == .matching || model.phase == .reading || model.phase == .saving || model.pendingStills > 0 || model.hasLiveIssues)
+        .sheet(item: $choice) { match in
+            NavigationStack {
+                ScrollView {
+                    VStack(spacing: 12) {
+                        Text("分享第 \(match.issue.id) 项")
+                        IssueImage(issue: match.issue, enlarged: true).frame(height: 180)
+                        Text("相册候选 · 确认后将读取原图和 MOV，可能使用 iCloud。")
+                            .font(.footnote)
+                        RecoverySuggestion(asset: match.asset) {
+                            choice = nil
+                            model.confirmMatch(match.issue.id, asset: match.asset)
+                        }
+                    }.padding()
+                }
+                .navigationTitle("核对实况")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("返回") { choice = nil }
+                    }
+                }
+            }
+        }
         .sheet(item: $selected) { issue in
             NavigationStack {
                 VStack(spacing: 12) {
@@ -87,10 +123,10 @@ struct ShareImportView: View {
                         }
                     }
                     if model.issues.count > model.pendingStills {
-                        Text("还有 \(model.issues.count - model.pendingStills) 项没有可保留的文件，需重新选择。")
+                        Text("还有 \(model.issues.count - model.pendingStills) 项没有可保留的静态图或视频。")
                     }
                     if model.hasLiveIssues {
-                        Text("这次未能从分享中取得可验证的原图和 MOV。转交后请打开 FileMann「传输 → 待补全实况」。仅记录序号、可用标识和小图等定位信息。只留静态图会缺少动态和声音。")
+                        Text("可从相册匹配，点候选图核对。需手动指定时，请转交 FileMann「传输 → 待补全实况」。仅留静态图会丢失动态和声音。")
                             .font(.footnote).foregroundStyle(.orange)
                     }
                     Text("点按查看大图。可在「照片 → 分享 → 选项 → 格式」选择「当前」后补选缺项。")
@@ -117,16 +153,32 @@ struct ShareImportView: View {
                                 Image(systemName: "chevron.right").foregroundStyle(.secondary)
                             }.contentShape(Rectangle())
                         }.buttonStyle(.plain)
+                        if !issue.candidates.isEmpty {
+                            ScrollView(.horizontal) {
+                                HStack {
+                                    ForEach(issue.candidates, id: \.localIdentifier) { asset in
+                                        Button { choice = Choice(issue: issue, asset: asset) } label: {
+                                            RecoverySuggestion(asset: asset)
+                                        }.buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
             Divider()
             if model.hasLiveIssues {
-                Button { model.handOffLivePhotos() } label: {
-                    Label("转交 FileMann 补全 \(model.liveIssueCount) 张实况", systemImage: "livephoto")
+                Button { model.matchLivePhotos() } label: {
+                    Label("从相册匹配实况", systemImage: "livephoto")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent).controlSize(.large)
+                Button { model.handOffLivePhotos() } label: {
+                    Label("转交 FileMann 补全 \(model.liveIssueCount) 张实况", systemImage: "tray.and.arrow.down")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
             }
             if model.pendingStills > 0 {
                 Button { model.approveStills() } label: {
