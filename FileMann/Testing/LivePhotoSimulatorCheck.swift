@@ -122,6 +122,7 @@ struct LivePhotoSimulatorCheck: View {
             try await LivePhotoRecovery.stage(pending, asset: asset, in: inbox)
             throw CocoaError(.fileWriteUnknown)
         } catch LivePhotoArchive.Issue.invalidPair {}
+        try await verifyShareMatch(asset, jpeg: thumb)
         try await verifyPreviewBatch(asset, jpeg: thumb)
         // A square presentation can differ from the camera aspect ratio.
         // The original filename is still useful for a user-confirmed suggestion.
@@ -191,6 +192,60 @@ struct LivePhotoSimulatorCheck: View {
               !resources.contains(where: { text.contains($0.originalFilename) }) else {
             throw CocoaError(.fileReadCorruptFile)
         }
+    }
+
+    @MainActor private func verifyShareMatch(_ asset: PHAsset, jpeg: Data) async throws {
+        let inbox = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: inbox) }
+        let sender = NSItemProvider()
+        let source = inbox.appendingPathComponent(".reference.jpg")
+        try jpeg.write(to: source)
+        sender.registerFileRepresentation(
+            forTypeIdentifier: "public.jpeg", fileOptions: [.openInPlace], visibility: .all
+        ) { done in
+            done(source, true, nil)
+            return nil
+        }
+        sender.registerDataRepresentation(forTypeIdentifier: LivePhotoArchive.identifier, visibility: .all) { done in
+            done(nil, CocoaError(.fileReadNoSuchFile))
+            return nil
+        }
+        let item = NSExtensionItem()
+        item.attachments = [sender]
+        var finished = [Bool]()
+        var failWrite = false
+        let model = ShareImportModel(items: [item], inboxDirectory: {
+            if failWrite { throw CocoaError(.fileWriteOutOfSpace) }
+            return inbox
+        }) { finished.append($0) }
+        model.start()
+        await model.work?.value
+        model.matchLivePhotos()
+        model.stopMatching()
+        await model.work?.value
+        guard model.phase == .review, model.pendingJPEGs == 1 else { throw LivePhotoArchive.Issue.missingPair }
+        model.matchLivePhotos()
+        await model.work?.value
+        guard model.phase == .review, model.staged == 0, finished.isEmpty,
+              let issue = model.issues.first, let candidate = issue.candidates.first,
+              candidate.localIdentifier == asset.localIdentifier,
+              let file = issue.still?.file, FileManager.default.fileExists(atPath: file.path),
+              try LiveRecoveryRequest.read(in: inbox).isEmpty else { throw LivePhotoArchive.Issue.invalidPair }
+        failWrite = true
+        model.confirmMatch(issue.id, asset: candidate)
+        await model.work?.value
+        guard model.phase == .review, model.staged == 0, model.pendingJPEGs == 1,
+              FileManager.default.fileExists(atPath: file.path) else { throw CocoaError(.fileWriteUnknown) }
+        failWrite = false
+        model.confirmMatch(issue.id, asset: candidate)
+        model.confirmMatch(issue.id, asset: candidate)
+        await model.work?.value
+        let staged = try ShareInbox.ingest(from: inbox, existing: []) { _ in }
+        guard finished == [true], model.liveCount == 1, model.staged == 1,
+              !FileManager.default.fileExists(atPath: file.path),
+              staged.livePhotos == 1, staged.added.count == 2, staged.missing.isEmpty,
+              staged.pendingLive.isEmpty else { throw LivePhotoArchive.Issue.invalidPair }
     }
 
     @MainActor private func verifyPreviewBatch(_ asset: PHAsset, jpeg: Data) async throws {

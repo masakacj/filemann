@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import UIKit
 import ImageIO
+import Photos
 
 struct ShareIssue: Identifiable {
     let id: Int
@@ -11,8 +12,25 @@ struct ShareIssue: Identifiable {
     var still: ShareStillReview?
     var isLive = false
     var assetID: String?
+    var candidates: [PHAsset] = []
 
-    /// Previews from the sender are display-only, regardless of representation.
+    func request(batch: UUID, preview: Data? = nil, created: Date = Date()) -> LiveRecoveryRequest {
+        LiveRecoveryRequest(batchID: batch, index: id, assetID: assetID, name: name,
+                            details: still?.details, preview: preview, created: created,
+                            capturedAt: still?.capturedAt, pairingID: still?.pairingID)
+    }
+
+    func reference(batch: UUID, created: Date = Date()) async -> LiveRecoveryRequest {
+        let image = await preview(maxPixels: 200)
+        var thumb = image?.jpegData(compressionQuality: 0.72)
+        if (thumb?.count ?? 0) > 60_000 {
+            let smaller = image?.preparingThumbnail(of: CGSize(width: 128, height: 128))
+            thumb = smaller?.jpegData(compressionQuality: 0.65)
+        }
+        return request(batch: batch, preview: (thumb?.count ?? 0) <= 60_000 ? thumb : nil, created: created)
+    }
+
+    /// Sender previews are only for visual matching and display.
     func preview(maxPixels: Int) async -> UIImage? {
         if let url = still?.file,
            let image = ShareStillReview.preview(at: url, maxPixels: maxPixels) {
@@ -46,7 +64,7 @@ struct ShareIssue: Identifiable {
 
 @MainActor
 final class ShareImportModel: ObservableObject {
-    enum Phase { case ready, reading, review, saving, closed }
+    enum Phase { case ready, reading, matching, recovering, review, saving, closed }
 
     private struct Incoming {
         let provider: NSItemProvider
@@ -180,6 +198,97 @@ final class ShareImportModel: ObservableObject {
         }
     }
 
+    func matchLivePhotos() {
+        guard phase == .review, let batch, hasLiveIssues else { return }
+        phase = .matching
+        message = "正在查找相册实况"
+        progress = 0
+        work = Task {
+            defer {
+                work = nil
+                if phase == .matching && Task.isCancelled {
+                    message = ""
+                    phase = .review
+                }
+            }
+            if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined {
+                _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+            }
+            guard !Task.isCancelled else { return }
+            guard PhotoAssetFilenameResolver.isAuthorized else {
+                message = "无法读取相册。请在设置中允许 FileMann 访问对应照片，或转交主 App 补全。"
+                phase = .review
+                return
+            }
+            var requests = [LiveRecoveryRequest]()
+            for issue in issues where issue.isLive {
+                requests.append(await issue.reference(batch: batch.id))
+                guard !Task.isCancelled else { return }
+            }
+            let results = await LivePhotoRecovery.lookup(requests, bookmarks: [:]) { done, total in
+                guard !Task.isCancelled else { return false }
+                self.message = "正在比对本机照片 \(done)/\(total)"
+                self.progress = Double(done) / Double(total)
+                return true
+            }
+            guard !Task.isCancelled else { return }
+            for request in requests {
+                guard let i = issues.firstIndex(where: { $0.id == request.index }),
+                      let match = results[request.id] else { continue }
+                switch match {
+                case .exact(let asset):
+                    await recover(request, asset: asset, confirmed: false)
+                case .suggestions(let assets, let reason):
+                    issues[i].candidates = assets
+                    issues[i].reason = reason ?? "请核对候选实况。"
+                }
+            }
+            finishMatching()
+        }
+    }
+
+    func stopMatching() {
+        guard phase == .matching else { return }
+        work?.cancel()
+        message = "正在停止查找"
+    }
+
+    func confirmMatch(_ index: Int, asset: PHAsset) {
+        guard phase == .review, let batch,
+              let issue = issues.first(where: { $0.id == index && $0.isLive }),
+              issue.candidates.contains(where: { $0.localIdentifier == asset.localIdentifier }) else { return }
+        phase = .recovering
+        work = Task {
+            defer { work = nil }
+            await recover(issue.request(batch: batch.id), asset: asset, confirmed: true)
+            finishMatching()
+        }
+    }
+
+    private func recover(_ request: LiveRecoveryRequest, asset: PHAsset, confirmed: Bool) async {
+        phase = .recovering
+        message = "正在验证第 \(request.index) 项的原图和 MOV"
+        do {
+            let url = try await LivePhotoRecovery.stage(request, asset: asset, in: inboxDirectory(),
+                                                        confirmed: confirmed)
+            guard !Task.isCancelled else { return }
+            record(url)
+            liveCount += 1
+            issues.first { $0.id == request.index }?.still?.discard()
+            issues.removeAll { $0.id == request.index }
+        } catch {
+            if let i = issues.firstIndex(where: { $0.id == request.index }) {
+                issues[i].reason = "未能补全。\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func finishMatching() {
+        guard !Task.isCancelled else { return }
+        message = ""
+        if issues.isEmpty { close() } else { phase = .review }
+    }
+
     /// Recovery and retaining a standalone still are separate decisions.
     /// Pending originals are not counted as staged files or passed to WebDAV.
     func handOffLivePhotos() {
@@ -194,19 +303,8 @@ final class ShareImportModel: ObservableObject {
             do {
                 for (offset, issue) in pending.enumerated() {
                     message = "正在记录待补全实况 \(offset + 1)/\(pending.count)"
-                    let image = await issue.preview(maxPixels: 200)
+                    records.append(await issue.reference(batch: batch.id, created: created))
                     try Task.checkCancellation()
-                    var thumb = image?.jpegData(compressionQuality: 0.72)
-                    if (thumb?.count ?? 0) > 60_000 {
-                        let smaller = image?.preparingThumbnail(of: CGSize(width: 128, height: 128))
-                        thumb = smaller?.jpegData(compressionQuality: 0.65)
-                    }
-                    records.append(LiveRecoveryRequest(
-                        batchID: batch.id, index: issue.id, assetID: issue.assetID,
-                        name: issue.name, details: issue.still?.details,
-                        preview: (thumb?.count ?? 0) <= 60_000 ? thumb : nil, created: created,
-                        capturedAt: issue.still?.capturedAt, pairingID: issue.still?.pairingID
-                    ))
                     progress = Double(offset + 1) / Double(pending.count)
                 }
                 try LiveRecoveryRequest.save(records, in: inboxDirectory())

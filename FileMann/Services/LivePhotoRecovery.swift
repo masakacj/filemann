@@ -111,10 +111,11 @@ enum LivePhotoRecovery {
         LivePhotoArchive.version(for: PHAssetResource.assetResources(for: asset).map(\.type)) != nil
     }
 
+    @discardableResult
     static func stage(
         _ request: LiveRecoveryRequest, asset: PHAsset, in inbox: URL,
         confirmed: Bool = false
-    ) async throws {
+    ) async throws -> URL {
         request.log.note("准备从相册读取", ["手动确认": confirmed ? 1 : 0,
                                        "实况标记": asset.mediaSubtypes.contains(.photoLive) ? 1 : 0])
         guard asset.mediaType == .image,
@@ -123,14 +124,15 @@ enum LivePhotoRecovery {
             throw LivePhotoArchive.Issue.invalidPair
         }
         try Task.checkCancellation()
-        try await importPair(asset, in: inbox, index: request.index, batch: request.batchID,
-                             expectedID: request.pairingID)
+        return try await importPair(asset, in: inbox, index: request.index, batch: request.batchID,
+                                    expectedID: request.pairingID)
     }
 
     /// A downloaded image may be playable in Photos even when the picker
     /// does not expose it through its Live Photos filter.
+    @discardableResult
     static func importPair(_ asset: PHAsset, in inbox: URL, index: Int,
-                           batch: UUID? = nil, expectedID: UUID? = nil) async throws {
+                           batch: UUID? = nil, expectedID: UUID? = nil) async throws -> URL {
         let log = LivePhotoLog(batch, index)
         let files = PHAssetResource.assetResources(for: asset)
         var live: PHLivePhoto?
@@ -156,7 +158,7 @@ enum LivePhotoRecovery {
         }
         defer { withExtendedLifetime(live) {} }
         let resources = live.map { PHAssetResource.assetResources(for: $0) } ?? files
-        _ = try await LivePhotoArchive.stage(resources: resources, index: index, batchID: batch, inbox: inbox,
-                                              expectedID: expectedID)
+        return try await LivePhotoArchive.stage(resources: resources, index: index, batchID: batch, inbox: inbox,
+                                                expectedID: expectedID)
     }
 }
