@@ -5,7 +5,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main, fix/hidden-live-jpeg-20270101]
+    branches: [main]
     paths:
       - 'FileMann/**'
       - 'FileMannShare/**'
@@ -298,9 +298,7 @@ jobs:
           shasum -a 256 "$PWD/build/FileMann-unsigned.ipa"
 
       - name: Upload unsigned Photos share preview
-        if: >-
-          github.ref == 'refs/heads/fix/hidden-live-jpeg-20270101' ||
-          (github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'refactor/persistent-transfer-config' && github.event.pull_request.head.repo.full_name == github.repository)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'refactor/persistent-transfer-config' && github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/upload-artifact@v4
         with:
           name: FileMann-Share-Preview-Unsigned
