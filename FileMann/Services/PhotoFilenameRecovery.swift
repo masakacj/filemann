@@ -45,9 +45,11 @@ enum PhotoFilenameRecoveryPolicy {
 }
 
 enum PhotoAssetFilenameResolver {
-    static func accessibleAsset(_ id: String?) -> PHAsset? {
+    static func accessibleAsset(_ id: String?, includeHidden: Bool = false) -> PHAsset? {
         guard isAuthorized, let id else { return nil }
-        return PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
+        let options = PHFetchOptions()
+        options.includeHiddenAssets = includeHidden
+        return PHAsset.fetchAssets(withLocalIdentifiers: [id], options: options).firstObject
     }
 
     static var isAuthorized: Bool {

@@ -4,6 +4,7 @@ import Photos
 
 struct ShareImportView: View {
     @ObservedObject var model: ShareImportModel
+    @State private var recoverHiddenLivePhotos = false
     @State private var selected: ShareIssue?
     private struct Choice: Identifiable {
         let issue: ShareIssue
@@ -19,13 +20,14 @@ struct ShareImportView: View {
                 Text("iOS 已交付 \(model.received) 项，请核对选择数量。")
                 Text("优先读取原格式。若只能取得 JPEG 副本，会先让你预览并决定是否保留。")
                     .foregroundStyle(.secondary)
-                Text("实况需要原图和配对 MOV。已识别的实况缺件时，可在此从相册匹配补全。")
+                Toggle("按隐藏相册实况添加", isOn: $recoverHiddenLivePhotos)
+                Text("开启后，即使只收到 JPEG 或 HEIC，也会先保留供实况匹配。点「从相册匹配实况」时会包含系统允许访问的隐藏照片。")
                     .font(.footnote).foregroundStyle(.secondary)
                 if !model.message.isEmpty {
                     Text(model.message).foregroundStyle(.orange)
                 }
                 Spacer(minLength: 0)
-                Button("添加到传输队列") { model.start() }
+                Button("添加到传输队列") { model.start(recoverHiddenLivePhotos: recoverHiddenLivePhotos) }
                     .buttonStyle(.borderedProminent).disabled(model.received == 0)
                 Button("取消") { model.close() }
             } else if model.phase == .review {

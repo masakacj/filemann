@@ -122,7 +122,8 @@ struct LivePhotoSimulatorCheck: View {
             try await LivePhotoRecovery.stage(pending, asset: asset, in: inbox)
             throw CocoaError(.fileWriteUnknown)
         } catch LivePhotoArchive.Issue.invalidPair {}
-        try await verifyShareMatch(asset, jpeg: thumb)
+        try await verifyShareMatch(asset, jpeg: thumb, jpegOnly: false)
+        try await verifyShareMatch(asset, jpeg: thumb, jpegOnly: true)
         try await verifyPreviewBatch(asset, jpeg: thumb)
         // A square presentation can differ from the camera aspect ratio.
         // The original filename is still useful for a user-confirmed suggestion.
@@ -194,7 +195,7 @@ struct LivePhotoSimulatorCheck: View {
         }
     }
 
-    @MainActor private func verifyShareMatch(_ asset: PHAsset, jpeg: Data) async throws {
+    @MainActor private func verifyShareMatch(_ asset: PHAsset, jpeg: Data, jpegOnly: Bool) async throws {
         let inbox = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: inbox) }
@@ -207,9 +208,11 @@ struct LivePhotoSimulatorCheck: View {
             done(source, true, nil)
             return nil
         }
-        sender.registerDataRepresentation(forTypeIdentifier: LivePhotoArchive.identifier, visibility: .all) { done in
-            done(nil, CocoaError(.fileReadNoSuchFile))
-            return nil
+        if !jpegOnly {
+            sender.registerDataRepresentation(forTypeIdentifier: LivePhotoArchive.identifier, visibility: .all) { done in
+                done(nil, CocoaError(.fileReadNoSuchFile))
+                return nil
+            }
         }
         let item = NSExtensionItem()
         item.attachments = [sender]
@@ -219,7 +222,7 @@ struct LivePhotoSimulatorCheck: View {
             if failWrite { throw CocoaError(.fileWriteOutOfSpace) }
             return inbox
         }) { finished.append($0) }
-        model.start()
+        model.start(recoverHiddenLivePhotos: jpegOnly)
         await model.work?.value
         model.matchLivePhotos()
         model.stopMatching()

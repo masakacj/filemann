@@ -44,6 +44,25 @@ final class ShareJPEGReviewTests: XCTestCase {
     }
 
     @MainActor
+    func testHiddenLiveModeKeepsUntaggedJPEGForMatching() async throws {
+        let item = NSExtensionItem()
+        item.attachments = [provider(try photo(17), heicName: false)]
+        let model = ShareImportModel(items: [item], inboxDirectory: { self.inbox }) { _ in }
+        model.start(recoverHiddenLivePhotos: true)
+        await model.work?.value
+        XCTAssertEqual(model.phase, .review)
+        XCTAssertTrue(model.hasLiveIssues)
+        XCTAssertEqual(model.pendingJPEGs, 1)
+        XCTAssertEqual(model.staged, 0)
+        XCTAssertEqual(model.liveCount, 0)
+        model.handOffLivePhotos()
+        await model.work?.value
+        let requests = try LiveRecoveryRequest.read(in: inbox)
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertNotNil(requests.first?.preview)
+    }
+
+    @MainActor
     func testRecoveryRetainsCaptureTimeForApprovedLiveStillAfterQueueReload() async throws {
         let input = try photo(42)
         let source = try XCTUnwrap(CGImageSourceCreateWithURL(input as CFURL, nil))

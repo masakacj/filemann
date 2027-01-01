@@ -3,6 +3,7 @@ import Combine
 import UIKit
 import ImageIO
 import Photos
+import UniformTypeIdentifiers
 
 struct ShareIssue: Identifiable {
     let id: Int
@@ -76,6 +77,7 @@ final class ShareImportModel: ObservableObject {
     private let finish: (Bool) -> Void
     private let inboxDirectory: () throws -> URL
     private(set) var work: Task<Void, Never>?
+    private var includeHidden = false
     private var batch: ShareBatch?
     @Published private(set) var phase = Phase.ready
     @Published private(set) var issues: [ShareIssue] = []
@@ -119,8 +121,9 @@ final class ShareImportModel: ObservableObject {
         finish(staged > 0 || deferredCount > 0)
     }
 
-    func start() {
+    func start(recoverHiddenLivePhotos: Bool = false) {
         guard phase == .ready, received > 0 else { return }
+        includeHidden = recoverHiddenLivePhotos
         phase = .reading
         work = Task {
             defer { work = nil }
@@ -134,11 +137,17 @@ final class ShareImportModel: ObservableObject {
                     let index = offset + 1
                     message = "正在读取第 \(index) 项，共 \(received) 项"
                     let provider = item.provider
-                    let live = LivePhotoArchive.isLive(provider)
-                    let source = LivePhotoArchive.Source()
-                    if !live && FileMannMediaRepresentation.preferredTypeIdentifier(
+                    let type = FileMannMediaRepresentation.preferredTypeIdentifier(
                         from: provider.registeredTypeIdentifiers
-                    ) == nil {
+                    )
+                    let recoverStill = recoverHiddenLivePhotos && type.map {
+                        $0 == UTType.jpeg.identifier || $0 == UTType.image.identifier ||
+                            FileMannMediaRepresentation.isHEICType($0)
+                    } == true
+                    let declaredLive = LivePhotoArchive.isLive(provider)
+                    let live = declaredLive || recoverStill
+                    let source = LivePhotoArchive.Source()
+                    if !live && type == nil {
                         issues.append(ShareIssue(id: index, provider: provider, name: item.name,
                                                  reason: "没有可用的图片或视频格式"))
                     } else {
@@ -156,7 +165,7 @@ final class ShareImportModel: ObservableObject {
                                 let format = still.signature == .heic ? "HEIC" : "JPEG"
                                 let log = LivePhotoLog(receipt.id, index)
                                 if !live { log.provider(provider) }
-                                log.note("静态图待确认", ["识别实况": live ? 1 : 0, "标识": source.assetID == nil ? 0 : 1,
+                                log.note("静态图待确认", ["识别实况": declaredLive ? 1 : 0, "按实况处理": live ? 1 : 0, "标识": source.assetID == nil ? 0 : 1,
                                                       "含配对标识": still.pairingID == nil ? 0 : 1,
                                                       "HEIC": still.signature == .heic ? 1 : 0,
                                                       "拍摄时间": still.capturedAt == nil ? 0 : 1])
@@ -169,7 +178,7 @@ final class ShareImportModel: ObservableObject {
                             }
                         } catch {
                             try Task.checkCancellation()
-                            LivePhotoLog(receipt.id, index).note("分享未暂存", ["识别实况": live ? 1 : 0], error: error)
+                            LivePhotoLog(receipt.id, index).note("分享未暂存", ["识别实况": declaredLive ? 1 : 0, "按实况处理": live ? 1 : 0], error: error)
                             issues.append(ShareIssue(
                                 id: index, provider: provider, name: item.name,
                                 reason: live ? "实况未成对暂存。\(error.localizedDescription)"
@@ -225,7 +234,9 @@ final class ShareImportModel: ObservableObject {
                 requests.append(await issue.reference(batch: batch.id))
                 guard !Task.isCancelled else { return }
             }
-            let results = await LivePhotoRecovery.lookup(requests, bookmarks: [:]) { done, total in
+            let results = await LivePhotoRecovery.lookup(
+                requests, bookmarks: [:], includeHidden: includeHidden
+            ) { done, total in
                 guard !Task.isCancelled else { return false }
                 self.message = "正在比对本机照片 \(done)/\(total)"
                 self.progress = Double(done) / Double(total)
@@ -241,6 +252,9 @@ final class ShareImportModel: ObservableObject {
                 case .suggestions(let assets, let reason):
                     issues[i].candidates = assets
                     issues[i].reason = reason ?? "请核对候选实况。"
+                    if includeHidden && assets.isEmpty {
+                        issues[i].reason += "若系统未开放隐藏原件，可在「照片」中导出未修改的原片，检查是否同时有图片和 MOV。"
+                    }
                 }
             }
             finishMatching()

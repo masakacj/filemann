@@ -140,10 +140,11 @@ enum LivePreviewSearch {
     // Nonisolated async work runs off the main actor. A synchronous PhotoKit
     // request has a single callback, bounded memory and no network fallback.
     static func search(
-        _ references: [Reference], progress: @MainActor (Int, Int) -> Bool
+        _ references: [Reference], includeHidden: Bool, progress: @MainActor (Int, Int) -> Bool
     ) async -> [String: LivePhotoRecovery.Match] {
         guard !references.isEmpty, PhotoAssetFilenameResolver.isAuthorized else { return [:] }
         let options = PHFetchOptions()
+        options.includeHiddenAssets = includeHidden
         var filters = [NSPredicate(format: "(mediaSubtypes & %d) != 0", PHAssetMediaSubtype.photoLive.rawValue)]
         // Restrict the extra resource check to sizes actually handed off.
         // Never admit a plain image just because its size matches.

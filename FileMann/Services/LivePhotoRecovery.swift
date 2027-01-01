@@ -15,23 +15,25 @@ enum LivePhotoRecovery {
     }
 
     static func lookup(
-        _ requests: [LiveRecoveryRequest], bookmarks: [String: Data],
+        _ requests: [LiveRecoveryRequest], bookmarks: [String: Data], includeHidden: Bool = false,
         progress: @MainActor (Int, Int) -> Bool
     ) async -> [String: Match] {
         var matches: [String: Match] = [:]
         var references: [LivePreviewSearch.Reference] = []
         for request in requests {
             if Task.isCancelled { return [:] }
-            let match = locate(request, stillBookmark: bookmarks[request.id], references: &references)
+            let match = locate(request, stillBookmark: bookmarks[request.id],
+                               includeHidden: includeHidden, references: &references)
             matches[request.id] = match
         }
-        let suggestions = await LivePreviewSearch.search(references, progress: progress)
+        let suggestions = await LivePreviewSearch.search(references, includeHidden: includeHidden, progress: progress)
         matches.merge(suggestions) { _, newer in newer }
         return matches
     }
 
     private static func locate(
-        _ request: LiveRecoveryRequest, stillBookmark: Data?, references: inout [LivePreviewSearch.Reference]
+        _ request: LiveRecoveryRequest, stillBookmark: Data?, includeHidden: Bool,
+        references: inout [LivePreviewSearch.Reference]
     ) -> Match {
         let log = request.log
         log.note("开始匹配", ["标识": request.assetID == nil ? 0 : 1,
@@ -44,7 +46,8 @@ enum LivePhotoRecovery {
         }
         var reason = "分享未提供照片标识"
         if let id = request.assetID, !id.isEmpty {
-            if let asset = PhotoAssetFilenameResolver.accessibleAsset(id), asset.localIdentifier == id {
+            if let asset = PhotoAssetFilenameResolver.accessibleAsset(id, includeHidden: includeHidden),
+               asset.localIdentifier == id {
                 if asset.mediaSubtypes.contains(.photoLive) || hasPair(asset) {
                     log.note("系统标识精确匹配")
                     return .exact(asset)
@@ -74,7 +77,7 @@ enum LivePhotoRecovery {
             }
         }
         if let date = capture {
-            let suggestions = near(date, log: log)
+            let suggestions = near(date, includeHidden: includeHidden, log: log)
             if !suggestions.isEmpty {
                 return .suggestions(suggestions, reason: "拍摄时间相近，请点开核对后确认。")
             }
@@ -90,8 +93,9 @@ enum LivePhotoRecovery {
         return .suggestions([], reason: reason + "。缺少可用预览和文件名，请手动指定。")
     }
 
-    private static func near(_ date: Date, log: LivePhotoLog) -> [PHAsset] {
+    private static func near(_ date: Date, includeHidden: Bool, log: LivePhotoLog) -> [PHAsset] {
         let options = PHFetchOptions()
+        options.includeHiddenAssets = includeHidden
         options.predicate = NSPredicate(
             format: "creationDate >= %@ AND creationDate <= %@",
             date.addingTimeInterval(-2) as NSDate, date.addingTimeInterval(2) as NSDate
