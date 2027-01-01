@@ -1,5 +1,6 @@
 import SwiftUI
 import Photos
+import PhotosUI
 
 struct RecoverySuggestion: View {
     let asset: PHAsset
@@ -43,6 +44,28 @@ struct RecoverySuggestion: View {
         }
         .onDisappear {
             if let requestID { PHImageManager.default().cancelImageRequest(requestID) }
+        }
+    }
+}
+
+struct ReplacementPicker: UIViewControllerRepresentable {
+    let finish: (PHPickerResult?) -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(finish) }
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var config = PHPickerConfiguration(photoLibrary: .shared())
+        config.filter = .images
+        config.selectionLimit = 1
+        config.preferredAssetRepresentationMode = .current
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ controller: PHPickerViewController, context: Context) {}
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        let finish: (PHPickerResult?) -> Void
+        init(_ finish: @escaping (PHPickerResult?) -> Void) { self.finish = finish }
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            finish(results.first)
         }
     }
 }

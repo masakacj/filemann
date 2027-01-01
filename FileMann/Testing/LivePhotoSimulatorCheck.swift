@@ -155,6 +155,7 @@ struct LivePhotoSimulatorCheck: View {
                 NSLocalizedDescriptionKey: "Embedded pair identifier not found on the local asset"
             ])
         }
+        try await verifyManualPick(folder: folder, expected: embedded)
         download.pairingID = UUID()
         guard case .suggestions(let excluded, _) = await LivePhotoRecovery.lookup(download),
               !excluded.contains(where: { $0.localIdentifier == asset.localIdentifier }) else {
@@ -193,6 +194,48 @@ struct LivePhotoSimulatorCheck: View {
               !resources.contains(where: { text.contains($0.originalFilename) }) else {
             throw CocoaError(.fileReadCorruptFile)
         }
+    }
+
+    @MainActor private func verifyManualPick(folder: URL, expected: UUID) async throws {
+        let inbox = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: inbox) }
+
+        func provider(withMovie: Bool) -> NSItemProvider {
+            let sender = NSItemProvider()
+            sender.suggestedName = "IMG_0123.JPG"
+            func register(_ type: String, _ ext: String) {
+                let url = folder.appendingPathComponent(".pair." + ext)
+                sender.registerFileRepresentation(
+                    forTypeIdentifier: type, fileOptions: [.openInPlace], visibility: .all
+                ) { done in
+                    done(url, true, nil)
+                    return nil
+                }
+            }
+            register("public.jpeg", "JPG")
+            if withMovie { register("com.apple.quicktime-movie", "MOV") }
+            return sender
+        }
+
+        let item = NSExtensionItem()
+        item.attachments = [provider(withMovie: false)]
+        let model = ShareImportModel(items: [item], inboxDirectory: { inbox }) { _ in }
+        model.start(recoverHiddenLivePhotos: true)
+        await model.work?.value
+        guard let issue = model.issues.first, issue.still?.pairingID == expected else {
+            throw LivePhotoArchive.Issue.missingPair
+        }
+        model.usePickedPhoto(issue.id, provider: provider(withMovie: false))
+        await model.work?.value
+        guard model.phase == .review, model.staged == 0, model.pendingJPEGs == 1 else {
+            throw LivePhotoArchive.Issue.invalidPair
+        }
+        model.usePickedPhoto(issue.id, provider: provider(withMovie: true))
+        await model.work?.value
+        let staged = try ShareInbox.ingest(from: inbox, existing: []) { _ in }
+        guard model.phase == .closed, model.liveCount == 1, staged.livePhotos == 1,
+              staged.added.count == 2, staged.pendingLive.isEmpty else { throw LivePhotoArchive.Issue.missingPair }
     }
 
     @MainActor private func verifyShareMatch(_ asset: PHAsset, jpeg: Data, jpegOnly: Bool) async throws {

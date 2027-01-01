@@ -248,13 +248,10 @@ final class ShareImportModel: ObservableObject {
                       let match = results[request.id] else { continue }
                 switch match {
                 case .exact(let asset):
-                    await recover(request, asset: asset, confirmed: false)
+                    await recover(request, from: .library(asset, confirmed: false))
                 case .suggestions(let assets, let reason):
                     issues[i].candidates = assets
                     issues[i].reason = reason ?? "请核对候选实况。"
-                    if includeHidden && assets.isEmpty {
-                        issues[i].reason += "若系统未开放隐藏原件，可在「照片」中导出未修改的原片，检查是否同时有图片和 MOV。"
-                    }
                 }
             }
             finishMatching()
@@ -271,20 +268,46 @@ final class ShareImportModel: ObservableObject {
         guard phase == .review, let batch,
               let issue = issues.first(where: { $0.id == index && $0.isLive }),
               issue.candidates.contains(where: { $0.localIdentifier == asset.localIdentifier }) else { return }
+        beginRecovery(issue.request(batch: batch.id), from: .library(asset, confirmed: true))
+    }
+
+    func usePickedPhoto(_ index: Int, provider: NSItemProvider) {
+        guard phase == .review, let batch,
+              let issue = issues.first(where: { $0.id == index && $0.isLive }) else { return }
+        beginRecovery(issue.request(batch: batch.id), from: .picker(provider))
+    }
+
+    private enum RecoverySource {
+        case library(PHAsset, confirmed: Bool)
+        case picker(NSItemProvider)
+    }
+
+    private func beginRecovery(_ request: LiveRecoveryRequest, from source: RecoverySource) {
         phase = .recovering
         work = Task {
             defer { work = nil }
-            await recover(issue.request(batch: batch.id), asset: asset, confirmed: true)
+            await recover(request, from: source)
             finishMatching()
         }
     }
 
-    private func recover(_ request: LiveRecoveryRequest, asset: PHAsset, confirmed: Bool) async {
+    private func recover(_ request: LiveRecoveryRequest, from source: RecoverySource) async {
         phase = .recovering
         message = "正在验证第 \(request.index) 项的原图和 MOV"
         do {
-            let url = try await LivePhotoRecovery.stage(request, asset: asset, in: inboxDirectory(),
-                                                        confirmed: confirmed)
+            let url: URL
+            switch source {
+            case .library(let asset, let confirmed):
+                url = try await LivePhotoRecovery.stage(request, asset: asset, in: inboxDirectory(),
+                                                       confirmed: confirmed)
+            case .picker(let provider):
+                // A locked hidden asset may be available only through the user's picker grant.
+                request.log.note("分享页手动指定实况")
+                url = try await LivePhotoArchive.stage(
+                    provider: provider, index: request.index, batchID: request.batchID,
+                    inbox: inboxDirectory(), expectedID: request.pairingID
+                )
+            }
             guard !Task.isCancelled else { return }
             record(url)
             liveCount += 1

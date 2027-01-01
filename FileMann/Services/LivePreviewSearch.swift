@@ -229,6 +229,7 @@ enum LivePreviewSearch {
             var verified = [Hit]()
             var possible = [Hit]()
             var conflicts = 0
+            var strongConflict = false
             for hit in hits[i] where !stopped {
                 let key = hit.asset.localIdentifier
                 if let expected = reference.pairingID {
@@ -236,7 +237,12 @@ enum LivePreviewSearch {
                         identifiers[key] = autoreleasepool { pairingID(hit.asset) }
                     }
                     if let actual = identifiers[key] {
-                        if actual == expected { verified.append(hit) } else { conflicts += 1 }
+                        if actual == expected {
+                            verified.append(hit)
+                        } else {
+                            conflicts += 1
+                            if hit.rank < 3 { strongConflict = true }
+                        }
                         continue
                     }
                 }
@@ -259,8 +265,8 @@ enum LivePreviewSearch {
                 reason = "未找到可靠匹配。以下是画面最接近的实况，仅供比对。不同请从全部照片指定。"
             } else if stopped {
                 reason = "已停止查找，可重新匹配。"
-            } else if conflicts > 0 {
-                reason = "候选的配对标识与分享图不同，请从全部照片指定原图。"
+            } else if strongConflict {
+                reason = "同名或画面相近的候选与分享图配对标识不同，请手动指定原件。"
             } else if eligible == 0 {
                 reason = "当前授权范围内没有实况照片。请检查相册或手动指定。"
             } else if missing > 0 && reference.preview != nil {

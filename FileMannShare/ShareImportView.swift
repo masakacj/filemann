@@ -1,10 +1,12 @@
 import SwiftUI
 import UIKit
 import Photos
+import PhotosUI
 
 struct ShareImportView: View {
     @ObservedObject var model: ShareImportModel
     @State private var recoverHiddenLivePhotos = false
+    @State private var picking: ShareIssue?
     @State private var selected: ShareIssue?
     private struct Choice: Identifiable {
         let issue: ShareIssue
@@ -56,6 +58,14 @@ struct ShareImportView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(20)
         .interactiveDismissDisabled(model.phase == .matching || model.phase == .reading || model.phase == .saving || model.pendingStills > 0 || model.hasLiveIssues)
+        .sheet(item: $picking) { issue in
+            ReplacementPicker { result in
+                picking = nil
+                if let result {
+                    model.usePickedPhoto(issue.id, provider: result.itemProvider)
+                }
+            }
+        }
         .sheet(item: $choice) { match in
             NavigationStack {
                 ScrollView {
@@ -128,7 +138,7 @@ struct ShareImportView: View {
                         Text("还有 \(model.issues.count - model.pendingStills) 项没有可保留的静态图或视频。")
                     }
                     if model.hasLiveIssues {
-                        Text("可从相册匹配，点候选图核对。需手动指定时，请转交 FileMann「传输 → 待补全实况」。仅留静态图会丢失动态和声音。")
+                        Text("锁定的隐藏照片不会出现在自动匹配中。可点下方「手动选取实况原件」，在系统选择器中解锁「已隐藏」并选中同一张。仅保留静态图会丢失动态和声音。")
                             .font(.footnote).foregroundStyle(.orange)
                     }
                     Text("点按查看大图。可在「照片 → 分享 → 选项 → 格式」选择「当前」后补选缺项。")
@@ -155,6 +165,11 @@ struct ShareImportView: View {
                                 Image(systemName: "chevron.right").foregroundStyle(.secondary)
                             }.contentShape(Rectangle())
                         }.buttonStyle(.plain)
+                        if issue.isLive {
+                            Button { picking = issue } label: {
+                                Label("手动选取实况原件", systemImage: "photo.on.rectangle")
+                            }.buttonStyle(.bordered)
+                        }
                         if !issue.candidates.isEmpty {
                             ScrollView(.horizontal) {
                                 HStack {
